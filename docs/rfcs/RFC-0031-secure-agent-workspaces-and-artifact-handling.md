@@ -342,6 +342,31 @@ bodies, or raw exceptions.
 
 ## Runtime lifecycle
 
+The composed workspace facade seals new service and administration admission
+before closing dependencies. Admitted service work must settle; the transfer
+runtime cancels queued and active work through its owned settlement boundary.
+A completed, valid export receipt is not discarded merely because shutdown
+requested cancellation. This is not an exactly-once guarantee for an external
+provider whose side effect or receipt remains unconfirmed.
+
+Administration admits at most 16 concurrent snapshots per administration boundary.
+A slot remains reserved through authorization and scanning and until any
+outstanding child settles, including after timeout or caller cancellation.
+Excess requests fail closed without starting provider work.
+
+Bounded administration authorization and scan tasks remain owned even after
+the caller times out or is cancelled. Shutdown retains dependencies until
+those tasks terminate. Cleanup, observer delivery, recovery, transfer workers
+and authoritative store closure retain ownership on incomplete shutdown;
+an unconfirmed close is not a successful close. A caller may retry cleanup
+without granting new admission. Noncooperative work is not forcibly interrupted.
+
+The facade, observer, cleanup and transfer runtime are construction-resource
+owners. Runtime includes them in reverse-order cleanup even if their start
+hook never completed. A partial worker creation failure retains the created
+tasks for confirmed termination and rejects further startup on that instance.
+
+
 `RuntimeAssembler` workspace composition is opt-in.
 
 When configured, Runtime owns authoritative store/backing-adapter lifecycle, transfer
@@ -454,3 +479,183 @@ surfaces are content-free, Runtime owns finite lifecycle, and omitting workspace
 configuration preserves Phoenix OS v0.30.0 behavior.
 
 RFC-0031 is accepted for Phoenix OS 0.31.0.
+
+Transfer worker task creation is fail-closed: cancellation monitoring is
+created before provider work, failed coroutine creation is cleaned up, and
+a failed job does not retire its worker. Export start-monitor creation
+failure cancels the queued job before yielding to a worker.
+
+Transfer start and cancellation monitors remain owned until termination.
+A close attempt cannot report completion while a monitor is pending; a
+later attempt can confirm settlement without issuing duplicate cancellation.
+
+Transfer auxiliary-monitor capacity is bounded per runtime by queue capacity
+plus twice the configured worker count. Pending monitors retain capacity
+until they settle. Saturation rejects new monitor creation without starting
+provider work that lacks its required monitoring. Completed monitors do not
+retain capacity while awaiting their done callbacks.
+
+Unexpected transfer-worker termination seals the transfer pool rather than
+silently advertising degraded capacity. Queued jobs are rejected, existing
+operations remain owned, and a fresh runtime is required for recovery after
+confirmed close. No automatic retry or provider-side rollback is implied.
+
+Unexpected cancellation of an export worker seals the transfer pool immediately.
+The worker retains a bounded settlement window for an already-started export,
+including an export already responding to caller cancellation. A validated
+receipt received within the applicable caller and worker budgets is preserved;
+otherwise the caller receives no success claim and outstanding provider work
+remains owned until confirmed termination. No retry or external rollback is implied.
+
+Authoritative write and import results must match the requested identity,
+content and next version (1 for creation, expected version plus 1 for update).
+The transfer runtime independently checks the import receipt version. A
+mismatched result is a codec failure, never a success observation. Rejection
+of a malformed post-commit result does not imply rollback of the mutation.
+
+Write and import result validation also binds media type, metadata and the
+complete admitted provenance, including final-admission lineage attributes.
+Export requires both authoritative reads to return identical records and bytes;
+metadata-only drift at the same version is a conflict before provider admission.
+These checks detect inconsistent responses, not a consistently dishonest store.
+
+Direct reads validate the original authorized scope, artifact identity, requested
+version and content integrity before binding a second authorization. Listings
+must match the authorized scope, path-segment prefix and result-count limit
+before final admission or success observation. The checks reject inconsistent
+storage responses; they do not independently attest the storage provider.
+
+The service independently checks active record timestamps and configured
+retention bounds. Read, list and export require live records both on receipt
+and after final admission, before publication or provider invocation. A valid
+committed write or import receipt need not still be live on return, but cannot
+report a future update or excessive retention. Clock consistency is required.
+
+Explicit deletion requires confirmed authoritative transaction state before
+reporting success or cleaning obsolete backing. A normal commit return with
+an unconfirmed state is a codec failure; an open transaction is rolled back
+best-effort. Confirmed post-commit outcomes remain successful despite ordinary
+exceptions or cancellation during commit acknowledgement. Logical deletion
+does not attest physical erasure or a dishonest transaction implementation.
+
+All authoritative workspace transaction paths require confirmed commit state
+before returning success or consuming a bounded cleanup page. Unconfirmed
+writes preserve prior authoritative backing and discard uncommitted candidate
+bytes best-effort. Unconfirmed read, listing, recovery and administration
+results are withheld; cleanup does not proceed from an unconfirmed page.
+Open transactions use the existing best-effort rollback path. Confirmation
+relies on the transaction provider's truthful state and does not independently
+prove durable storage or physical erasure.
+
+If rollback leaves a transaction open, or its outcome is indeterminate,
+retain the transaction and seal admission at this workspace store. Preserve
+both previous and candidate backing; delete uncommitted candidate bytes
+only after confirmed rollback. Close must not claim confirmed shutdown
+while the instance has an unresolved transaction. The quarantine is sticky:
+no automatic transaction retry, reconciliation, or reset is provided.
+The instance requires controlled recovery. Already admitted operations may
+remain blocked by a provider lock; no forced cancellation or global isolation
+of other consumers of the shared state store is implied.
+
+An admitted expiration cleanup page rechecks workspace availability after
+page confirmation, at each record boundary, after authoritative record and
+ledger reads, and after backing deletion and conditional metadata mutation.
+Quarantine prevents subsequent cleanup calls and a successful batch report.
+Already initiated provider I/O can still complete; an already removed expired
+backing object is not restored automatically. No provider-wide atomic fence
+or cancellation of in-flight I/O is implied.
+
+The concrete workspace store exposes its sticky quarantine separately from
+closure. The core service and runtime owner consume the optional status
+capability without changing legacy provider protocols. Quarantine makes the
+owner and facade unavailable and prevents new core operations, publication
+of reads/listings after final admission and entry into external transfers
+following final admission. Already confirmed mutations and external receipts
+are not reclassified as rollback. Other independently managed providers
+without this optional capability retain their existing contract.
+
+Transfer admission and worker dequeue respect the optional core quarantine
+status. A dequeued operation also checks quarantine at actual service entry.
+Workers leaving the pool reject remaining queued jobs through existing worker
+loss handling. Already entered operations retain their existing settlement
+contract, including valid confirmed receipts. Idle workers remain owned until
+close; this is not an asynchronous provider-wide interrupt or reconciliation.
+
+Direct administration checks the optional store quarantine status before
+authorization, before scanning and before snapshot publication. The cleanup
+owner propagates that status to scheduling. At its next tick or worker
+boundary the cleanup runtime stops scheduling and discards pending cycles;
+already entered cycles retain their existing settlement contract. An idle
+worker remains owned until explicit close. This does not imply an immediate
+asynchronous interrupt of a sleeping scheduler or provider call.
+
+Before publishing a newly generated backing key, require confirmed absence.
+A pre-existing object is a conflict even if its content matches. Explicit
+backing conflicts during publication relinquish candidate cleanup ownership;
+rollback must not delete the conflicting object. Normal restart uses unique
+write tokens and does not implicitly reconcile orphaned objects. Existence
+checking is not an atomic create-only ownership receipt, and does not fence
+independent providers or resolve ambiguous same-content publication races.
+
+Authoritative writes require a create-only backing capability. The reference
+adapters reject every existing key, including identical bytes, at the actual
+publication boundary. A synchronous creation acknowledgement establishes
+candidate cleanup ownership only after publication; unacknowledged bytes
+are retained for reconciliation. The ordinary idempotent adapter write API
+is unchanged. Legacy adapters without create-only support fail closed on
+workspace writes but may still serve reads. Provider implementations must
+acknowledge truthfully and must not invoke the acknowledgement after return.
+This is not independent proof of ownership against a dishonest adapter or
+an external filesystem writer replacing objects after publication.
+
+Experimental independent write-intent journal: an explicitly provisioned,
+dedicated local SQLite file records at most one pending write. The record
+contains opaque candidate and previous backing keys, a digest and operation
+identity, not artifact content. BEGIN IMMEDIATE serializes competing intent
+writers. FULL synchronous mode is required with DELETE journaling. Opening
+never recreates, clears, or reconciles a pending intent. Settlement requires
+an exact intent match and an independently established authoritative outcome.
+This primitive is not connected to workspace admission or transaction
+execution yet. Trusted directory ownership and explicit provisioning are
+required; external journal deletion/replacement, power-loss durability and
+multi-store deployment binding are not independently established.
+
+The experimental journal is now an explicit opt-in StateStoreWorkspaceStore
+constructor dependency. Begin precedes backing publication; only a confirmed
+commit settles an intent automatically. All failures after begin, including
+confirmed rollback, retain a pending record for conservative manual review.
+An inaccessible journal seals the current instance. Confirmed commits retain
+their receipts even if journal settlement fails. Reopening the same pending
+journal blocks admission and close confirmation. An active local intent is
+not classified as quarantine in its owning instance. This is not a global
+fence: all cooperating instances must share the journal, and non-write
+transactions are not independently journaled. No configuration defaults or
+production migration are changed.
+
+Experimental controlled reconciliation: an operator may settle one pending
+write intent after a diagnostic. The request names the exact intent and the
+exact expected observation; any difference is rejected and nothing is cleared.
+Evidence is re-read inside a SQLite BEGIN IMMEDIATE transaction, which excludes
+an open metadata writer on the same database, and the intent is settled before
+that transaction is rolled back. Records alone are not proof, because an empty,
+foreign or restored metadata database can show the same ones: the journal
+binding described below must independently agree. Inconclusive evidence stays
+quarantined. Other State Store providers are rejected. Reconciliation
+never deletes bytes: unreferenced candidate or obsolete previous objects are
+reported to the caller, not recorded durably. A store instance sealed by a
+journal fault must be reopened. Nothing is wired to configuration, runtime
+composition or operator commands, and the caller must authorize the decision.
+
+Experimental journal binding: a journal owns a random identity and the number of
+writes it has confirmed. An explicit one-time binding stores that identity in the
+metadata store. Every journaled write first requires both sides to agree, before
+any intent or bytes exist, and then advances the metadata row in the same
+transaction as its records, with the token of its intent. For a pending intent,
+a row one ahead with that token proves commit; a row equal to the confirmed
+position proves the write did not commit in that store. An absent, foreign, older
+or newer row proves nothing. This lets a crash during the first write of an
+artifact be released without guessing. Bindings are never replaced and a used
+journal cannot be rebound, so restoring only one side of a backup stops journaled
+writes until controlled review. Journal schema version 1 is rejected, not
+migrated; no released configuration creates one. The binding does not identify
+the byte backing, which the caller must still supply correctly.

@@ -6,7 +6,18 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
 
-from phoenix_os.agent.contracts import AgentRunId, ToolInvocationRequest, ToolInvocationResult
+from phoenix_os.agent.checkout_durable_evidence import (
+    is_checkout_read_durable_binding,
+    is_checkout_read_unavailable,
+)
+from phoenix_os.agent.checkout_read_context import ReadContextStore, project_live_checkout_read
+from phoenix_os.agent.contracts import (
+    AgentMessage,
+    AgentRunId,
+    ToolInvocationRequest,
+    ToolInvocationResult,
+    ToolResultStatus,
+)
 from phoenix_os.agent.durable_attempts import DurableExecutionAttemptRecorder
 from phoenix_os.agent.durable_contracts import CheckpointEnvelope
 from phoenix_os.agent.durable_lease_keepalive import (
@@ -17,6 +28,7 @@ from phoenix_os.agent.durable_tool import (
     DurableToolPreSubmitValidator,
 )
 from phoenix_os.agent.durable_tool_execution import (
+    DurableToolExecutionResult,
     DurableToolResultMetadataProjectorFactory,
     execute_durable_tool,
 )
@@ -66,6 +78,7 @@ class DurableAgentToolExecutionDriver:
         lease_keepalive_factory: StoreBackedDurableLeaseKeepaliveFactory | None = None,
         pre_submit_validator: DurableToolPreSubmitValidator | None = None,
         result_metadata_projector_factory: DurableToolResultMetadataProjectorFactory | None = None,
+        read_context_store: ReadContextStore | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         if not isinstance(binding_provider, DurableToolBindingProvider):
@@ -102,12 +115,39 @@ class DurableAgentToolExecutionDriver:
         self._pre_submit_validator = pre_submit_validator
         self._result_metadata_projector_factory = result_metadata_projector_factory
         self._clock = clock
+        self._read_context_store = read_context_store
+        self._pending_context: (
+            tuple[DurableToolAttemptBinding, DurableToolExecutionResult] | None
+        ) = None
         self._agent_run_id: AgentRunId | None = None
         self._last_checkpoint: CheckpointEnvelope | None = None
 
     @property
     def last_checkpoint(self) -> CheckpointEnvelope | None:
         return self._last_checkpoint
+
+    def clear_tool_message(self) -> None:
+        self._pending_context = None
+
+    async def project_tool_message(
+        self, result: ToolInvocationResult, *, remaining_prompt_bytes: int
+    ) -> AgentMessage | None:
+        pending = self._pending_context
+        self.clear_tool_message()
+        if self._read_context_store is None or str(result.tool_id) != "workspace.read":
+            return None
+        if pending is None or pending[1].result is not result:
+            raise AgentStateConflictError()
+        binding, executed = pending
+        if is_checkout_read_unavailable(binding, result):
+            return None  # No file content to project; the plain content-free answer is used.
+        return await project_live_checkout_read(
+            self._read_context_store,
+            binding,
+            executed,
+            remaining_prompt_bytes=remaining_prompt_bytes,
+            clock=self._clock,
+        )
 
     async def execute(
         self,
@@ -123,6 +163,7 @@ class DurableAgentToolExecutionDriver:
         cancellation: AgentCancellationToken,
         prepare_time: datetime,
     ) -> ToolInvocationResult:
+        self.clear_tool_message()
         if not isinstance(executor, BoundedAgentExecutor):
             raise TypeError("executor must be BoundedAgentExecutor")
         if not isinstance(adapter, ToolAdapter):
@@ -177,4 +218,12 @@ class DurableAgentToolExecutionDriver:
             clock=self._clock,
         )
         self._last_checkpoint = executed.checkpoint
+        if (
+            self._read_context_store is not None
+            and str(invocation.tool_id) == "workspace.read"
+            and executed.result.status is ToolResultStatus.SUCCEEDED
+        ):
+            if not is_checkout_read_durable_binding(binding):
+                raise AgentStateConflictError()
+            self._pending_context = (binding, executed)
         return executed.result

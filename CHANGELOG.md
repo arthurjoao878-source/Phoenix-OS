@@ -6,8 +6,42 @@
 - Prepared Phoenix OS 0.39.0 release-candidate metadata for RFC-0039 official config/doctor/task operation and controlled development-checkout workspace mutation.
 - Added bounded checkout list/read discovery, controlled `workspace.patch`, trusted diff review, exact approval binding, final commit revalidation, and content-free operator patch results through existing Phoenix authority boundaries.
 - Added the separately invoked official-wheel real-provider dogfood checklist required before RFC-0039 acceptance.
+- Added the opt-in `native_tool_calling` profile setting, which offers the reviewed list/read/patch tools through native Ollama tool calling and translates each answer back into the unchanged strict v1 model-turn envelope.
+- `phoenix task run` and `phoenix task resume` now show the completed model answer to the local operator on stderr, terminal-escaped and marked as untrusted; the stdout summary, `task status`, HTTP responses, and durable state remain content-free.
+- `workspace.list` and `workspace.read` now answer that a missing, protected, or not admitted target is unavailable, with the readable prefixes, so the model can correct a wrong path within the unchanged run limits. Policy denial, a changed checkout root, exhausted budgets, and `workspace.patch` failures still end the task. The output schemas changed, so runs left unfinished by an earlier build cannot be resumed.
+
+- `phoenix task resume` typed at a terminal now asks for the exact task text again and continues a task that was stopped before a model turn or while a patch waited for `PREPARE` or `APPLY`. The run keeps its identity, spent budget, and original time limit; the model starts again from the task alone, reads the files again, and every patch needs a new review. An interrupted model or tool call, a different text, an ended or expired run, and a run still in use are refused with a fixed reason and no durable change. New operators created by `phoenix operator bootstrap` receive `agent.resume`; existing operators are unchanged.
+
+- The fixed `native_tool_calling` instructions now tell the model to read a named file before it answers about it, and to copy file and folder names exactly as written.
+- With `native_tool_calling`, a replacement whose old text is missing from the file or appears more than once no longer ends the task. It becomes a new authorized read of that same file, and the model is told how to choose text that appears once. No patch is proposed, no approval is asked, and every attempt spends the unchanged run limits.
+- A task run or resumed at a terminal now ends with the files that Phoenix itself changed, or `none`, on stderr, so a model answer that claims a change can be checked at once. An approved patch whose result was not confirmed is named for a manual check.
+- A task run or resumed at a terminal that ends without completing now says why on stderr, with one fixed sentence that never contains task, file, or model text. The recorded status, the stdout summary, `task status`, and durable state are unchanged.
+
+- `phoenix task recover` marks one interrupted model call as having an unknown result. It never resumes or repeats the task.
+- The opt-in `read_context_utf8` profile setting gives a read-only profile the text of its configured context files directly.
+
+### Changed
+- Runtime shutdown now stops new work, waits for admitted work, and closes dependencies in order. A closure that cannot be confirmed raises `ShutdownUnconfirmedError` instead of being ignored.
+- A workspace backing must implement the exclusive `create` operation before a workspace accepts writes.
+
+### Fixed
+- Durable and workspace storage stop after a commit or rollback that cannot be confirmed, and check the database structure when it is opened.
+- Native tool-calling tasks may now use the whole reviewed two-minute agent model turn; the local transport and inference limits no longer end a slow local model after 60 seconds. Other profiles keep their limits.
+- A listing now tells the model when the folder has entries that cannot be shown, so it is not described as empty.
+- Applied `workspace.patch` results now carry exact content-free provenance, so an approved and applied patch no longer ends its task as failed.
+
+- The durable lease of a task is now kept current while the operator reviews a patch and across many quick model or tool steps. Before, an approval given more than 30 seconds after the last renewal, or a long run of short steps, ended the task with a state conflict and no change applied. Waiting for `PREPARE` or `APPLY` no longer stops the runtime, and ends unapproved when the shown time runs out.
+- An applied `workspace.patch` now counts as a tool call in the durable budget and in `task status`, like list and read already did, and the operator sees its before/after content digests on stderr.
+- The hidden `Task:` input now reports how many characters arrived and refuses control characters, so a failed paste is noticed before the model is called.
+
+- A resumed task now continues under the limits admitted for its profile and can offer `workspace.patch` for review. Before, every resume of a standalone task ended with an error.
+
+- The operator now sees the `run_id` before the `PREPARE` question, so a task stopped there can be resumed, and a resumed task releases its lease as soon as it ends.
 
 ### Security
+- The running Phoenix package, the active virtual environment, and the SQLite files beside the durable database are now protected targets of `phoenix task`. Before, a checkout that contained the running Phoenix could offer its own code for a reviewed patch.
+- Added the RFC-0039 threat-model and invariant review.
+- The temporary file of a `workspace.patch` is now named after its already durable attempt. `task status` reports that name as `workspace_patch_leftover_name` while the attempt is interrupted, indeterminate, or could not be cleaned up. Phoenix never reuses or removes such a leftover by itself, and checkout list/read/patch treat it as reserved.
 - Workspace content and model output remain data, not authority; explicit checkout roots, read/patch prefixes, protected targets, freshness, metadata safety, bounds, approval, cancellation, deadlines, and final revalidation remain authoritative.
 - Stale, unobserved, binary, special/reparse, metadata-unsafe, oversized, protected-target, and indeterminate-effect cases fail closed without blind replay.
 - Git mutation, arbitrary shell, generic filesystem write, cloud routing, desktop-wide control, and connector expansion remain outside RFC-0039 v0.39 scope.

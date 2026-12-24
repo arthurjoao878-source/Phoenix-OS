@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -59,9 +60,11 @@ from phoenix_os.agent.durable_reliability import (
 from phoenix_os.agent.errors import (
     AgentAuthorizationRejectedError,
     AgentCodecError,
+    AgentServiceUnavailableError,
     AgentStateConflictError,
 )
 from phoenix_os.policy import SecurityContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 _OWNER_ID_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,127})$")
 
@@ -300,6 +303,7 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         selected_attempt_recorder = (
             StoreBackedDurableExecutionAttemptRecorder(
                 store=store,
+                lease_manager=lease_manager,
                 metadata_projector=metadata_projector,
             )
             if attempt_recorder is None
@@ -322,6 +326,7 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         self._resume_context = resume_context
         self._fault_injector = selected_fault_injector
         self._closed = False
+        self._unconfirmed_release: DurableLease | None = None
 
     @property
     def closed(self) -> bool:
@@ -423,7 +428,7 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
                 now=now,
             )
         finally:
-            await self._lease_manager.release(lease, now=now)
+            await self._release_owned(lease, now=now)
 
     async def persist_indeterminate_candidate(
         self,
@@ -563,7 +568,7 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
                 now=now,
             )
         finally:
-            await self._lease_manager.release(lease, now=now)
+            await self._release_owned(lease, now=now)
 
     async def persist_indeterminate_candidate_with_lease(
         self,
@@ -696,9 +701,29 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         return tuple(assessments)
 
     async def close(self) -> None:
-        """Stop new startup assessments without closing composed dependencies."""
-
+        """Stop admission; unresolved ownership must not imply a safe shutdown."""
         self._closed = True
+        if self._unconfirmed_release is not None:
+            raise ShutdownUnconfirmedError("startup recovery lease release unconfirmed")
+
+    async def _release_owned(self, lease: DurableLease, *, now: datetime) -> None:
+        try:
+            await self._lease_manager.release(lease, now=now)
+        except asyncio.CancelledError:
+            if self._unconfirmed_release is None:
+                self._unconfirmed_release = lease
+            raise
+        except AgentStateConflictError:
+            # A conflict may mean a replacement owner, not a failed service.
+            # Preserve the public conflict contract, but never treat it as
+            # confirmation that this lease was released.
+            if self._unconfirmed_release is None:
+                self._unconfirmed_release = lease
+            raise
+        except Exception as exception:
+            if self._unconfirmed_release is None:
+                self._unconfirmed_release = lease
+            raise AgentServiceUnavailableError() from exception
 
     @staticmethod
     def _require_run_id(run_id: DurableAgentRunId) -> None:
@@ -706,6 +731,8 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
             raise TypeError("run_id must be DurableAgentRunId")
 
     def _ensure_open(self) -> None:
+        if self._unconfirmed_release is not None:
+            raise AgentServiceUnavailableError()
         if self._closed:
             raise RuntimeError("durable recovery coordinator is closed")
 

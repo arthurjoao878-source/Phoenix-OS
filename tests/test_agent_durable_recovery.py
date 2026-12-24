@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -46,8 +47,13 @@ from phoenix_os.agent.durable_recovery import (
     classify_recovery_checkpoint,
     validate_authoritative_checkpoint_history,
 )
-from phoenix_os.agent.errors import AgentCodecError, AgentStateConflictError
+from phoenix_os.agent.errors import (
+    AgentCodecError,
+    AgentServiceUnavailableError,
+    AgentStateConflictError,
+)
 from phoenix_os.agent.state import AgentBudgetSnapshot
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 NOW = datetime(2026, 7, 31, 6, tzinfo=UTC)
 RECOVERY_TIME = NOW + timedelta(minutes=10)
@@ -575,3 +581,78 @@ def test_public_authoritative_checkpoint_history_rejects_terminal_continuation()
 
     with pytest.raises(AgentCodecError, match="continued after a terminal checkpoint"):
         validate_authoritative_checkpoint_history(second, (root, second))
+
+
+@pytest.mark.parametrize("operation", ["assess", "persist"])
+@pytest.mark.parametrize("failure", ["before", "after", "conflict", "cancelled"])
+async def test_codex_transfer_unconfirmed_recovery_release_blocks_admission(
+    operation: str,
+    failure: str,
+) -> None:
+    class Manager(InMemoryDurableLeaseManager):
+        calls = 0
+        last_lease: DurableLease | None = None
+
+        async def release(self, lease: DurableLease, *, now: datetime) -> None:
+            self.calls += 1
+            self.last_lease = lease
+            if failure == "before":
+                raise AgentServiceUnavailableError()
+            if failure == "conflict":
+                raise AgentStateConflictError()
+            if failure == "cancelled":
+                raise asyncio.CancelledError()
+            await super().release(lease, now=now)
+            raise AgentServiceUnavailableError()
+
+    manager = Manager()
+    store = InMemoryDurableRunStore(lease_manager=manager)
+    first = _checkpoint(
+        active_attempt=_model_attempt(ExecutionAttemptStatus.STARTED)
+        if operation == "persist"
+        else None,
+    )
+    await store.create(first)
+    other_id = DurableAgentRunId(UUID("10000000-0000-0000-0000-000000000003"))
+    await store.create(_checkpoint(durable_run_id=other_id))
+    coordinator = StartupDurableRecoveryCoordinator(
+        store=store,
+        lease_manager=manager,
+        compatibility_validator=_compatibility_validator(),
+    )
+    execute = (
+        coordinator.assess_candidate
+        if operation == "assess"
+        else coordinator.persist_indeterminate_candidate
+    )
+    expected = {
+        "cancelled": asyncio.CancelledError,
+        "conflict": AgentStateConflictError,
+        "before": AgentServiceUnavailableError,
+        "after": AgentServiceUnavailableError,
+    }[failure]
+    with pytest.raises(expected):
+        await execute(DURABLE_RUN_ID, owner_id="startup-worker", now=RECOVERY_TIME)
+    assert coordinator._unconfirmed_release is manager.last_lease
+    assert manager.last_lease is not None
+    assert manager.calls == 1
+    current = await store.get_current(DURABLE_RUN_ID)
+    assert current is not None
+    if operation == "persist":
+        assert current.status is DurableRunStatus.INDETERMINATE_MODEL
+    else:
+        assert current == first
+    assert (await manager.get_current(DURABLE_RUN_ID, now=RECOVERY_TIME) is None) == (
+        failure == "after"
+    )
+    with pytest.raises(AgentServiceUnavailableError):
+        await coordinator.assess_candidate(other_id, owner_id="startup-worker", now=RECOVERY_TIME)
+    assert await manager.get_current(other_id, now=RECOVERY_TIME) is None
+    assert await store.get_recovery_attempt_count(other_id) == 0
+    for _ in range(2):
+        with pytest.raises(ShutdownUnconfirmedError):
+            await coordinator.close()
+    assert manager.calls == 1
+    assert not store.closed and not manager.closed
+    await store.close()
+    await manager.close()

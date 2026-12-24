@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 from phoenix_os.agent.durable_codec import (
@@ -157,8 +158,16 @@ async def create_integrated_durable_root(
     binding: IntegratedAgentRunBinding,
     *,
     provenance: IntegratedDataProvenance,
+    trusted_root_sealer: Callable[
+        [CheckpointEnvelope, IntegratedAgentRunBinding], CheckpointEnvelope
+    ]
+    | None = None,
 ) -> CheckpointEnvelope:
-    """Project and publish the exact sequence-one integrated root through RFC-0028."""
+    """Publish ONE root; an optional server-owned sealer runs before store.create.
+
+    A trusted_root_sealer is internal, not user/model input. No completion
+    semantics are enabled until admission/receipt/recovery are wired.
+    """
 
     if not isinstance(store, DurableRunStore):
         raise TypeError("store must implement DurableRunStore")
@@ -167,6 +176,35 @@ async def create_integrated_durable_root(
         binding,
         provenance=provenance,
     )
+    if trusted_root_sealer is not None:
+        if not callable(trusted_root_sealer):
+            raise TypeError("trusted_root_sealer must be callable")
+        candidate = trusted_root_sealer(projected, binding)
+        if not isinstance(candidate, CheckpointEnvelope):
+            raise IntegratedAgentValidationError("root sealer returned invalid checkpoint")
+        if candidate.digest != checkpoint_envelope_digest(candidate):
+            raise IntegratedAgentValidationError("sealed completion root digest invalid")
+        original_metadata = dict(projected.metadata.metadata)
+        candidate_metadata = dict(candidate.metadata.metadata)
+        prefix = "rfc0039.completion."
+        extra_keys = set(candidate_metadata) - set(original_metadata)
+        if (
+            not extra_keys
+            or any(not key.startswith(prefix) for key in extra_keys)
+            or any(candidate_metadata.get(key) != value for key, value in original_metadata.items())
+        ):
+            raise IntegratedAgentValidationError("completion sealer modified unrelated metadata")
+        restored = replace(
+            candidate,
+            digest=projected.digest,
+            metadata=replace(candidate.metadata, metadata=original_metadata),
+        )
+        if restored != projected or (
+            decode_integrated_durable_projection(candidate)
+            != decode_integrated_durable_projection(projected)
+        ):
+            raise IntegratedAgentValidationError("completion sealer modified official root")
+        projected = candidate
     await store.create(projected)
     return projected
 

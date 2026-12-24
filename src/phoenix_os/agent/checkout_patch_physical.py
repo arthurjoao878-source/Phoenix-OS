@@ -5,13 +5,12 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import secrets
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from phoenix_os.agent.checkout_patch_commit import (
     CheckoutPatchCommitTicket,
@@ -25,6 +24,7 @@ from phoenix_os.agent.checkout_workspace import (
     MAX_CHECKOUT_TEXT_READ_BYTES,
     CheckoutReadResult,
     RegisteredDevelopmentCheckoutAdapter,
+    checkout_patch_temp_name,
 )
 from phoenix_os.agent.contracts import AgentRunId, AgentStepId, ToolCallId
 from phoenix_os.agent.errors import AgentCodecError, AgentStateConflictError
@@ -83,6 +83,10 @@ class CheckoutPatchPhysicalCommitResult:
             raise ValueError("physical commit result status must be applied")
 
 
+class CheckoutPatchTempCleanupError(AgentCodecError):
+    """Raised when no effect happened but the temporary file could not be removed."""
+
+
 class CheckoutPatchCommitIndeterminateError(RuntimeError):
     """Raised only after physical replacement may already have occurred."""
 
@@ -111,10 +115,15 @@ def commit_checkout_patch_physical(
     step_id: AgentStepId,
     call_id: ToolCallId,
     pre_effect_validator: Callable[[], None],
+    attempt_token: UUID | None = None,
     _physical_backend: _PhysicalCommitBackend | None = None,
     _security_backend: _SecurityObserverBackend | None = None,
 ) -> CheckoutPatchPhysicalCommitResult:
-    """Apply one exact prepared candidate through same-directory atomic replacement."""
+    """Apply one exact prepared candidate through same-directory atomic replacement.
+
+    A durable caller passes its already persisted attempt identity as ``attempt_token``, so a
+    temporary file left by a process loss is attributable to exactly one recorded attempt.
+    """
 
     if not isinstance(adapter, RegisteredDevelopmentCheckoutAdapter):
         raise TypeError("adapter must be RegisteredDevelopmentCheckoutAdapter")
@@ -132,6 +141,7 @@ def commit_checkout_patch_physical(
         raise TypeError("call_id must be ToolCallId")
     if not callable(pre_effect_validator):
         raise TypeError("pre_effect_validator must be callable")
+    temp_name = checkout_patch_temp_name(uuid4() if attempt_token is None else attempt_token)
 
     physical_backend = (
         _physical_backend if _physical_backend is not None else _WindowsPhysicalCommitBackend()
@@ -165,7 +175,7 @@ def commit_checkout_patch_physical(
     if _digest(candidate) != ticket.after_content_digest:
         raise AgentStateConflictError()
 
-    temp_path = _write_same_directory_temp(target, candidate)
+    temp_path = _write_same_directory_temp(target, candidate, temp_name)
     effect_started = False
 
     try:
@@ -284,39 +294,32 @@ def _read_stable_file(
     return payload
 
 
-def _write_same_directory_temp(target: Path, candidate: bytes) -> Path:
+def _write_same_directory_temp(target: Path, candidate: bytes, name: str) -> Path:
     if not isinstance(candidate, bytes):
         raise TypeError("candidate must be bytes")
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    for _ in range(8):
-        name = f".phoenix-patch-{secrets.token_hex(16)}.tmp"
-        temp_path = target.parent / name
-        try:
-            descriptor = os.open(temp_path, flags, 0o600)
-        except FileExistsError:
-            continue
-        except OSError as exception:
-            raise AgentCodecError("workspace patch temp file cannot be created") from exception
+    temp_path = target.parent / name
+    if temp_path.parent != target.parent:
+        raise AgentCodecError("workspace patch temp file escaped target directory")
+    try:
+        # An existing file is never reused, overwritten, or removed here.
+        descriptor = os.open(temp_path, flags, 0o600)
+    except OSError as exception:
+        raise AgentCodecError("workspace patch temp file cannot be created") from exception
 
-        try:
-            with os.fdopen(descriptor, "wb", closefd=True) as handle:
-                descriptor = -1
-                handle.write(candidate)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except Exception:
-            if descriptor >= 0:
-                os.close(descriptor)
-            _strict_unlink(temp_path)
-            raise
-
-        if temp_path.parent != target.parent:
-            _strict_unlink(temp_path)
-            raise AgentCodecError("workspace patch temp file escaped target directory")
-        return temp_path
-
-    raise AgentCodecError("workspace patch temp file name allocation failed")
+    try:
+        with os.fdopen(descriptor, "wb", closefd=True) as handle:
+            descriptor = -1
+            handle.write(candidate)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        _strict_unlink(temp_path)
+        raise
+    return temp_path
 
 
 class _WindowsPhysicalCommitBackend:
@@ -424,7 +427,9 @@ def _strict_unlink(path: Path) -> None:
     except FileNotFoundError:
         return
     except OSError as exception:
-        raise AgentCodecError("workspace patch temp file cleanup failed") from exception
+        raise CheckoutPatchTempCleanupError(
+            "workspace patch temp file cleanup failed"
+        ) from exception
 
 
 def _best_effort_unlink(path: Path) -> None:

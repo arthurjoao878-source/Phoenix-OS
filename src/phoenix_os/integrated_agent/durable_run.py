@@ -26,6 +26,7 @@ from phoenix_os.agent.checkout_patch_durable_driver import (
     CheckoutPatchDurableToolExecutionDriver,
 )
 from phoenix_os.agent.contracts import (
+    AgentMessage,
     AgentRunId,
     AgentRunRequest,
     AgentRunResult,
@@ -78,6 +79,7 @@ from phoenix_os.agent.execution import BoundedAgentExecutor
 from phoenix_os.agent.loop import (
     AgentModelTurnExecutionDriver,
     AgentToolExecutionDriver,
+    AgentToolMessageProjector,
     ToolApprovalResolver,
 )
 from phoenix_os.agent.state import AgentBudgetSnapshot, AgentCancellationToken
@@ -227,6 +229,19 @@ class _CheckoutReadBudgetBoundToolExecutionDriver:
         self._driver = driver
         self._read_budget = read_budget
 
+    def clear_tool_message(self) -> None:
+        if isinstance(self._driver, AgentToolMessageProjector):
+            self._driver.clear_tool_message()
+
+    async def project_tool_message(
+        self, result: ToolInvocationResult, *, remaining_prompt_bytes: int
+    ) -> AgentMessage | None:
+        if isinstance(self._driver, AgentToolMessageProjector):
+            return await self._driver.project_tool_message(
+                result, remaining_prompt_bytes=remaining_prompt_bytes
+            )
+        return None
+
     async def execute(
         self,
         executor: BoundedAgentExecutor,
@@ -269,6 +284,7 @@ def _create_checkout_read_durable_tool_execution_driver(
     clock: Callable[[], datetime],
     approval_service: ToolApprovalService | None = None,
     approval_resolver: ToolApprovalResolver | None = None,
+    read_context_utf8: bool = False,
 ) -> AgentToolExecutionDriver:
     if not isinstance(read_budget, CheckoutReadCumulativeByteBudget):
         raise TypeError("read_budget must be CheckoutReadCumulativeByteBudget")
@@ -284,6 +300,7 @@ def _create_checkout_read_durable_tool_execution_driver(
         lease_renewal_interval=lease_renewal_interval,
         pre_submit_validator=read_budget,
         result_metadata_projector_factory=CheckoutReadDurableResultMetadataProjectorFactory(),
+        read_context_utf8=read_context_utf8,
         clock=clock,
     )
     fallback = _CheckoutReadBudgetBoundToolExecutionDriver(generic_driver, read_budget)
@@ -310,6 +327,7 @@ def _create_checkout_read_durable_tool_execution_driver(
         approval_service=approval_service,
         approval_resolver=approval_resolver,
         lease_keepalive_factory=keepalive_factory,
+        lease=lease,
         clock=clock,
     )
 
@@ -539,7 +557,10 @@ class IntegratedDurableRunCoordinator:
         lease_renewal_interval: timedelta = timedelta(seconds=10),
         clock: Callable[[], datetime] = _utc_now,
         checkpoint_id_factory: Callable[[], CheckpointId] = CheckpointId,
+        read_context_utf8: bool = False,
     ) -> None:
+        if type(read_context_utf8) is not bool:
+            raise TypeError("read_context_utf8 must be a boolean")
         if not isinstance(service, IntegratedDurableAgentServiceDelegate):
             raise TypeError("service must implement IntegratedDurableAgentServiceDelegate")
         if not isinstance(durable_stack, DurableAgentRuntimeStack):
@@ -562,6 +583,7 @@ class IntegratedDurableRunCoordinator:
         _require_integrated_checkout_history_validator(durable_stack.history_validator)
 
         self._service = service
+        self._read_context_utf8 = read_context_utf8
         self._durable_stack = durable_stack
         self._root_provider = root_provider
         self._owner_id = owner_id
@@ -584,7 +606,18 @@ class IntegratedDurableRunCoordinator:
         *,
         cancellation: AgentCancellationToken | None = None,
         _authority_freshness: AuthorityFreshnessValidator | None = None,
+        _trusted_root_sealer: Callable[
+            [CheckpointEnvelope, IntegratedAgentRunBinding], CheckpointEnvelope
+        ]
+        | None = None,
     ) -> AgentRunResult:
+        # RFC-0039 opt-in remains deliberately unavailable. A root declaration
+        # alone is NOT proof of checkout.read, and resume has a separate
+        # validator chain. Do not publish an unenforceable completion promise.
+        if _trusted_root_sealer is not None:
+            raise IntegratedAgentValidationError(
+                "completion-read runtime requires reviewed terminal and recovery gates"
+            )
         if not isinstance(request, AgentRunRequest):
             raise TypeError("request must be AgentRunRequest")
         if not isinstance(binding, IntegratedAgentRunBinding):
@@ -665,6 +698,7 @@ class IntegratedDurableRunCoordinator:
                 clock=self._clock,
                 approval_service=approval_service,
                 approval_resolver=approval_resolver,
+                read_context_utf8=self._read_context_utf8,
             )
             if _authority_freshness is None:
                 result = await self._service.run(
@@ -716,6 +750,8 @@ class IntegratedDurableRunCoordinator:
         _authority_freshness: AuthorityFreshnessValidator | None = None,
     ) -> AgentRunResult:
         """Continue one already-active durable run under a caller-owned lease."""
+        if self._read_context_utf8:
+            raise AgentStateConflictError()  # Experimental context resupply not reviewed.
 
         if not isinstance(request, AgentRunRequest):
             raise TypeError("request must be AgentRunRequest")
@@ -789,6 +825,7 @@ class IntegratedDurableRunCoordinator:
                 lease_renewal_interval=self._lease_renewal_interval,
                 clock=self._clock,
             )
+            approval_service, approval_resolver = _patch_approval_dependencies(self._service)
             read_budget = _create_checkout_read_cumulative_byte_budget(binding)
             tool_driver = _create_checkout_read_durable_tool_execution_driver(
                 self._durable_stack,
@@ -796,6 +833,8 @@ class IntegratedDurableRunCoordinator:
                 lease_renewal_interval=self._lease_renewal_interval,
                 read_budget=read_budget,
                 clock=self._clock,
+                approval_service=approval_service,
+                approval_resolver=approval_resolver,
             )
             service = self._service
             if not isinstance(service, IntegratedDurableAgentContinuationServiceDelegate):

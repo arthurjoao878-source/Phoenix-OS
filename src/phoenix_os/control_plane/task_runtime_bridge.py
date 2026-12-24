@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from phoenix_os.agent.checkout_patch_durable import checkout_patch_leftover_name
 from phoenix_os.agent.durable_authorization import PolicyEngineDurableResumeAuthorizer
 from phoenix_os.agent.durable_cancellation import (
     DurableCancellationCoordinator,
@@ -83,6 +84,7 @@ class TaskStatusSummary:
     provider_failure_category: str | None
     durable_recovery_disposition: str | None
     terminal_category: str | None
+    workspace_patch_leftover_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -126,6 +128,7 @@ class TaskStatusSummary:
             ("provider_failure_category", self.provider_failure_category),
             ("durable_recovery_disposition", self.durable_recovery_disposition),
             ("terminal_category", self.terminal_category),
+            ("workspace_patch_leftover_name", self.workspace_patch_leftover_name),
         ):
             if optional_string_value is not None and (
                 not isinstance(optional_string_value, str) or not optional_string_value
@@ -229,6 +232,9 @@ def project_authorized_durable_task_status(
         provider_failure_category=None,
         durable_recovery_disposition=recovery_disposition,
         terminal_category=(checkpoint.status.value if checkpoint.status.terminal else None),
+        workspace_patch_leftover_name=checkout_patch_leftover_name(
+            checkpoint.metadata.active_attempt
+        ),
     )
 
 

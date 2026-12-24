@@ -13,10 +13,13 @@ from uuid import UUID
 from phoenix_os.agent.checkout_agent_tools import (
     CHECKOUT_LIST_TOOL_ID,
     CHECKOUT_READ_TOOL_ID,
+    CHECKOUT_UNAVAILABLE_KEY,
     CheckoutToolAdapter,
     checkout_integrated_binding_id,
     checkout_tool_surface_resource,
+    is_checkout_target_unavailable,
 )
+from phoenix_os.agent.checkout_patch_agent_tool import CheckoutPatchToolAdapter
 from phoenix_os.agent.checkout_workspace import (
     MAX_CHECKOUT_LIST_ENTRIES,
     checkout_path_resource,
@@ -61,6 +64,7 @@ from phoenix_os.agent.workspace_authorization import (
     WORKSPACE_EXPORT_ACTION,
     WORKSPACE_IMPORT_ACTION,
     WORKSPACE_LIST_ACTION,
+    WORKSPACE_PATCH_ACTION,
     WORKSPACE_READ_ACTION,
     WORKSPACE_WRITE_ACTION,
 )
@@ -167,7 +171,7 @@ class IntegratedAgentExecutionGuard:
         state = _IntegratedExecutionRunState(
             request=request,
             task=task,
-            provenance=_task_provenance(task),
+            provenance=integrated_task_provenance(task),
             budget=IntegratedRunBudget(
                 self._profile.budget_extension,
                 started_at=request.created_at,
@@ -205,7 +209,7 @@ class IntegratedAgentExecutionGuard:
             raise IntegratedAgentValidationError(
                 "integrated restored run agent does not match profile"
             )
-        required = frozenset(_task_provenance(task).atoms)
+        required = frozenset(integrated_task_provenance(task).atoms)
         if not required.issubset(frozenset(provenance.atoms)):
             raise IntegratedAgentValidationError(
                 "restored integrated provenance does not preserve task binding"
@@ -585,7 +589,9 @@ class IntegratedAgentExecutionGuard:
         return value
 
 
-def _task_provenance(task: IntegratedTaskRequest) -> IntegratedDataProvenance:
+def integrated_task_provenance(task: IntegratedTaskRequest) -> IntegratedDataProvenance:
+    """Return the provenance of a model context that holds only the exact task."""
+
     atoms = [
         IntegratedDataProvenanceAtom(
             source_kind=IntegratedDataSourceKind.USER_TASK,
@@ -761,6 +767,8 @@ def _downstream_result_atoms(
     output = _validated_result_output(result)
     if isinstance(adapter, CheckoutToolAdapter):
         return _checkout_result_atoms(binding, invocation, output, adapter)
+    if isinstance(adapter, CheckoutPatchToolAdapter):
+        return _checkout_patch_result_atoms(binding, invocation, output, adapter)
     if binding.boundary is IntegratedDownstreamBoundary.MEMORY:
         return _memory_result_atoms(binding, invocation, output)
     if binding.boundary is IntegratedDownstreamBoundary.WORKSPACE:
@@ -888,6 +896,20 @@ def _checkout_result_atoms(
         f"registration-generation:{registration.generation}",
         f"root-identity:{registration.root_identity}",
     )
+
+    if CHECKOUT_UNAVAILABLE_KEY in output:
+        if binding.action_family != str(adapter.tool_id) or not is_checkout_target_unavailable(
+            registration.read_prefixes, invocation.arguments, output
+        ):
+            raise IntegratedAgentValidationError("development checkout answer is invalid")
+        # Whether a target exists is still workspace information, so it keeps that lineage.
+        return (
+            IntegratedDataProvenanceAtom(
+                source_kind=IntegratedDataSourceKind.WORKSPACE,
+                source_binding=checkout_tool_surface_resource(registration),
+                freshness_bindings=(*common, "operation:unavailable"),
+            ),
+        )
 
     if adapter.tool_id == CHECKOUT_LIST_TOOL_ID:
         if binding.action_family != WORKSPACE_LIST_ACTION:
@@ -1039,6 +1061,77 @@ def _checkout_result_atoms(
         )
 
     raise IntegratedAgentValidationError("unsupported development checkout result tool")
+
+
+def _checkout_patch_result_atoms(
+    binding: IntegratedToolBinding,
+    invocation: ToolInvocationRequest,
+    output: Mapping[str, AgentJsonValue],
+    adapter: CheckoutPatchToolAdapter,
+) -> tuple[IntegratedDataProvenanceAtom, ...]:
+    """Derive exact content-free provenance for one applied development checkout patch."""
+
+    registration = adapter.registration
+    if (
+        not isinstance(binding, IntegratedDownstreamBridgeBinding)
+        or binding.boundary is not IntegratedDownstreamBoundary.WORKSPACE
+        or binding.binding_id != checkout_integrated_binding_id(registration)
+        or binding.generation != registration.generation
+        or binding.action_family != WORKSPACE_PATCH_ACTION
+        or binding.tool_id != adapter.tool_id
+        or invocation.tool_id != adapter.tool_id
+        or invocation.resolved_resource != checkout_tool_surface_resource(registration)
+    ):
+        raise IntegratedAgentValidationError("development checkout patch binding changed")
+
+    workspace_id = _required_uuid_text(
+        output.get("workspace_id"),
+        label="development checkout patch workspace id",
+    )
+    before_digest = _required_digest(
+        output.get("before_content_digest"),
+        label="development checkout patch before digest",
+    )
+    after_digest = _required_digest(
+        output.get("after_content_digest"),
+        label="development checkout patch after digest",
+    )
+    preparation_digest = _required_digest(
+        output.get("preparation_digest"),
+        label="development checkout patch preparation digest",
+    )
+    logical_path = output.get("logical_path")
+    if (
+        workspace_id != str(registration.workspace_id)
+        or not isinstance(logical_path, str)
+        or logical_path != invocation.arguments.get("logical_path")
+        or before_digest != invocation.arguments.get("base_content_digest")
+        or after_digest == before_digest
+        or output.get("review_status") != "approved"
+        or output.get("status") != "applied"
+    ):
+        raise IntegratedAgentValidationError("development checkout patch result changed")
+    try:
+        resource = checkout_path_resource(registration, logical_path)
+    except (AgentError, TypeError, ValueError) as exception:
+        raise IntegratedAgentValidationError(
+            "development checkout patch path is invalid"
+        ) from exception
+    return (
+        IntegratedDataProvenanceAtom(
+            source_kind=IntegratedDataSourceKind.WORKSPACE,
+            source_binding=resource,
+            freshness_bindings=(
+                f"tool-call:{invocation.call_id}",
+                f"registration-generation:{registration.generation}",
+                f"root-identity:{registration.root_identity}",
+                "operation:patch",
+                f"before-content-digest:{before_digest}",
+                f"content-digest:{after_digest}",
+                f"preparation-digest:{preparation_digest}",
+            ),
+        ),
+    )
 
 
 def _workspace_result_atoms(

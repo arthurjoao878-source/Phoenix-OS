@@ -84,6 +84,7 @@ class _FakeOwner:
 class _FakeAdministration:
     calls: ClassVar[list[tuple[str, object, dict[str, object]]]] = []
     policies: ClassVar[list[PolicyEngine]] = []
+    sinks: ClassVar[list[object]] = []
 
     def __init__(
         self,
@@ -92,9 +93,12 @@ class _FakeAdministration:
         policy: PolicyEngine,
         lease_owner_id: object,
         authority_freshness: object,
+        final_output_sink: object,
+        failure_reason_sink: object,
     ) -> None:
         del owner, lease_owner_id, authority_freshness
         type(self).policies.append(policy)
+        type(self).sinks.extend((final_output_sink, failure_reason_sink))
 
     async def run(self, authentication: object, **kwargs: object) -> object:
         type(self).calls.append(("run", authentication, kwargs))
@@ -148,6 +152,7 @@ def _reset_fakes() -> None:
     _FakeAuthenticator.seen.clear()
     _FakeAdministration.calls.clear()
     _FakeAdministration.policies.clear()
+    _FakeAdministration.sinks.clear()
 
 
 @pytest.fixture
@@ -276,6 +281,10 @@ def test_bootstrap_resume_forwards_exact_resupply_object(
     action, _authentication, kwargs = _FakeAdministration.calls[0]
     assert action == "resume"
     assert kwargs["context_resupply"] is resupply
+    assert _FakeAdministration.sinks == [
+        bootstrap._show_model_answer,
+        bootstrap._show_failure_reason,
+    ]
 
 
 def test_bootstrap_requires_resume_context_resupply(
@@ -517,7 +526,7 @@ def test_compose_runtime_wires_same_structured_binding_to_policy_and_provider() 
 
     assert "task_model_binding = _standalone_task_model_binding(operator_model)" in source
     assert "binding=task_model_binding" in source
-    assert "providers = _ollama_providers(configuration, task_model_binding)" in source
+    assert "_ollama_providers(configuration, task_model_binding, transport_limits)" in source
     assert "task_model_binding" in providers_source
     assert "model.descriptor == task_model_binding.descriptor" in providers_source
 
@@ -533,3 +542,25 @@ def test_bootstrap_never_configures_cli_credential_as_bootstrap_operator_token()
     assert "control_plane_operator_registry=operator_registry" in source
     assert "control_plane_operator_token=" not in source
     assert "SecurityContext(" not in inspect.getsource(bootstrap)
+
+
+def test_recovery_bridge_dispatches_without_runtime_type_only_name(
+    _surface: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "11111111-1111-1111-1111-111111111111"
+    expected = TaskRunSummary(1, "task-1", run_id, "indeterminate_model")
+
+    async def invoke(self: object, **kwargs: object) -> TaskRunSummary:
+        assert kwargs["action"] == "recover"
+        assert kwargs["run_id"] == run_id
+        assert kwargs["expected_version"] == 4
+        assert kwargs["profile"] is _surface.profile
+        return expected
+
+    monkeypatch.setattr(bootstrap.StandaloneTaskRuntimeBridge, "_invoke", invoke)
+    assert (
+        bootstrap.StandaloneTaskRuntimeBridge().recover(
+            configuration=_configuration(), run_id=run_id, expected_version=4
+        )
+        == expected
+    )

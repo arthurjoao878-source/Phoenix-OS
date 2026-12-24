@@ -38,6 +38,7 @@ from phoenix_os.inference import ModelId, ModelProviderId, inference_model_resou
 from phoenix_os.observability import InMemorySink, ObservabilityHub
 from phoenix_os.policy import PolicyEffect, PolicyEngine, PolicyRule, PrincipalType, SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 def _context() -> SecurityContext:
@@ -422,13 +423,52 @@ async def test_agent_shutdown_bounds_stubborn_adapter_close_and_finishes_state()
     )
     await stack.service.start(_runtime_context())
 
-    with pytest.raises(TimeoutError, match="shutdown close timed out"):
+    with pytest.raises(ShutdownUnconfirmedError, match="shutdown not confirmed"):
         await asyncio.wait_for(stack.service.stop(_runtime_context()), timeout=1)
 
     assert adapter.close_started.is_set()
     snapshot = await stack.service.snapshot()
-    assert snapshot.state is AgentServiceState.STOPPED
-    assert stack.registry.closed
+    assert snapshot.state is AgentServiceState.STOPPING
+    assert not stack.registry.closed
+    with pytest.raises(ShutdownUnconfirmedError):
+        await stack.service.stop(_runtime_context())
 
     adapter.release.set()
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_shutdown_waiter_cancellation_does_not_close_early() -> None:
+    from phoenix_os.runtime.errors import ShutdownUnconfirmedError
+
+    limits = AgentLimits(
+        shutdown_grace=timedelta(milliseconds=50), cancellation_grace=timedelta(milliseconds=50)
+    )
+    configuration = _configuration(limits=limits)
+    adapter = StubbornClosingModelAdapter()
+    stack = create_agent_runtime_stack(
+        configuration=configuration,
+        model_adapter=adapter,
+        tool_resolvers=(),
+        tool_adapters=(),
+        policy=_policy(configuration),
+        events=EventBus(),
+    )
+    await stack.service.start(_runtime_context())
+    first = asyncio.create_task(stack.service.stop(_runtime_context()))
+    await adapter.close_started.wait()
+    second = asyncio.create_task(stack.service.stop(_runtime_context()))
+    await asyncio.sleep(0)
+    assert not second.done()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not stack.registry.closed
+    try:
+        with pytest.raises(ShutdownUnconfirmedError):
+            await second
+        assert stack.service.state is AgentServiceState.STOPPING
+        assert not stack.registry.closed
+    finally:
+        adapter.release.set()
+        await asyncio.sleep(0)

@@ -38,6 +38,7 @@ from phoenix_os.agent.errors import (
     AgentCodecError,
     AgentStateConflictError,
 )
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 def test_retention_worker_configuration_has_finite_defaults() -> None:
@@ -1829,11 +1830,11 @@ async def test_retention_worker_close_cancels_active_pass_after_shutdown_grace()
     close_task = asyncio.create_task(worker.close())
 
     try:
-        await asyncio.sleep(0.05)
-
-        assert close_task.done() is True
-
-        await close_task
+        # Wait for actual shutdown acknowledgement, not an assumed 50 ms
+        # scheduler quantum. The configured grace periods total 110 ms.
+        await asyncio.wait_for(asyncio.shield(close_task), timeout=1.0)
+        assert not store.release_first_scan.is_set()
+        assert active_pass.cancelled()
 
         with pytest.raises(asyncio.CancelledError):
             await active_pass
@@ -1924,21 +1925,17 @@ async def test_retention_worker_close_is_finite_when_active_pass_ignores_cancell
             timeout=1.0,
         )
 
-        await asyncio.wait_for(
-            close_task,
-            timeout=0.25,
-        )
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(close_task, timeout=0.25)
 
         assert active_pass.done() is False
 
         snapshot = await worker.snapshot()
 
-        assert snapshot.state is DurableRetentionWorkerState.CLOSED
+        assert snapshot.state is DurableRetentionWorkerState.CLOSING
 
-        await asyncio.wait_for(
-            worker.close(),
-            timeout=0.25,
-        )
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(worker.close(), timeout=0.25)
     finally:
         store.release_scan.set()
 
@@ -1947,7 +1944,8 @@ async def test_retention_worker_close_is_finite_when_active_pass_ignores_cancell
             return_exceptions=True,
         )
 
-        await worker.close()
+        with pytest.raises(ShutdownUnconfirmedError):
+            await worker.close()
         await store.close()
 
 
@@ -2014,17 +2012,15 @@ async def test_retention_worker_consumes_late_stubborn_pass_failure() -> None:
     )
 
     try:
-        await asyncio.wait_for(
-            worker.close(),
-            timeout=0.25,
-        )
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(worker.close(), timeout=0.25)
 
         assert store.cancellation_seen.is_set()
         assert active_pass.done() is False
 
         snapshot = await worker.snapshot()
 
-        assert snapshot.state is DurableRetentionWorkerState.CLOSED
+        assert snapshot.state is DurableRetentionWorkerState.CLOSING
 
         store.release_scan.set()
 
@@ -2048,7 +2044,8 @@ async def test_retention_worker_consumes_late_stubborn_pass_failure() -> None:
             return_exceptions=True,
         )
 
-        await worker.close()
+        with pytest.raises(ShutdownUnconfirmedError):
+            await worker.close()
         await store.close()
 
 
@@ -2942,10 +2939,8 @@ async def test_retention_worker_consumes_failure_completed_during_cancellation_g
     )
 
     try:
-        await asyncio.wait_for(
-            worker.close(),
-            timeout=0.25,
-        )
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(worker.close(), timeout=0.25)
 
         assert active_pass.done() is True
 
@@ -2953,7 +2948,7 @@ async def test_retention_worker_consumes_failure_completed_during_cancellation_g
 
         snapshot = await worker.snapshot()
 
-        assert snapshot.state is DurableRetentionWorkerState.CLOSED
+        assert snapshot.state is DurableRetentionWorkerState.CLOSING
         assert snapshot.passes_started == 1
         assert snapshot.passes_completed == 0
         assert snapshot.passes_timed_out == 0
@@ -2965,7 +2960,8 @@ async def test_retention_worker_consumes_failure_completed_during_cancellation_g
             return_exceptions=True,
         )
 
-        await worker.close()
+        with pytest.raises(ShutdownUnconfirmedError):
+            await worker.close()
         await store.close()
 
 
@@ -2975,7 +2971,7 @@ async def test_retention_worker_consumes_late_failure_when_close_itself_is_cance
 
     configuration = DurableRetentionWorkerConfiguration(
         pass_timeout=timedelta(seconds=30),
-        shutdown_grace=timedelta(seconds=30),
+        shutdown_grace=timedelta(milliseconds=20),
         cancellation_grace=timedelta(milliseconds=50),
     )
 
@@ -3037,7 +3033,9 @@ async def test_retention_worker_consumes_late_failure_when_close_itself_is_cance
 
         snapshot = await worker.snapshot()
 
-        assert snapshot.state is DurableRetentionWorkerState.CLOSED
+        with pytest.raises(ShutdownUnconfirmedError):
+            await worker.close()
+        assert snapshot.state is DurableRetentionWorkerState.CLOSING
         assert snapshot.passes_started == 1
         assert snapshot.passes_completed == 0
         assert snapshot.passes_timed_out == 0
@@ -3052,7 +3050,8 @@ async def test_retention_worker_consumes_late_failure_when_close_itself_is_cance
             return_exceptions=True,
         )
 
-        await worker.close()
+        with pytest.raises(ShutdownUnconfirmedError):
+            await worker.close()
         await store.close()
 
 

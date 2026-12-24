@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from phoenix_os.agent.authorization import AGENT_RUN_ACTION, TOOL_INVOKE_ACTION
-from phoenix_os.agent.durable_authorization import AGENT_CANCEL_ACTION
+from phoenix_os.agent.durable_authorization import AGENT_CANCEL_ACTION, AGENT_RESUME_ACTION
 from phoenix_os.agent.workspace_authorization import (
     WORKSPACE_LIST_ACTION,
     WORKSPACE_PATCH_ACTION,
@@ -105,6 +105,7 @@ def test_bootstrap_creates_one_maintainer_with_exact_task_permissions(
         {
             AGENT_RUN_ACTION,
             AGENT_CANCEL_ACTION,
+            AGENT_RESUME_ACTION,
             INFERENCE_MODEL_ACTION,
             TOOL_INVOKE_ACTION,
             WORKSPACE_LIST_ACTION,

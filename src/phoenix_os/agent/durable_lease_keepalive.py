@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from phoenix_os.agent.durable_contracts import DurableLease
@@ -223,3 +224,31 @@ class StoreBackedDurableLeaseKeepaliveFactory:
             renewal_interval=self._renewal_interval,
             clock=self._clock,
         )
+
+    @asynccontextmanager
+    async def hold(
+        self,
+        lease: DurableLease,
+        *,
+        cancellation: AgentCancellationToken,
+    ) -> AsyncIterator[None]:
+        """Keep one current lease while an operator decides and no effect is in flight."""
+
+        self.require_compatible(lease)
+        now = self._clock()
+        _require_timezone_aware(now, label="clock result")
+        keepalive = self.create(await self._lease_manager.renew(lease, now=now))
+        waiting = DurableSubmissionStartedSignal()
+        waiting.mark_started()
+        keepalive.start(started_signal=waiting, cancellation=cancellation)
+        try:
+            yield
+        except Exception as exception:
+            await keepalive.stop()
+            if keepalive.failure is not None:
+                raise keepalive.failure from exception
+            raise
+        finally:
+            await keepalive.stop()
+        if keepalive.failure is not None:
+            raise keepalive.failure

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -496,6 +497,7 @@ class InboundManager:
         self._clock = resolved_clock
         self._source_id_factory = source_id_factory
         self._closed = False
+        self._operations = ServiceOperationDrain(InboundManagerClosedError)
         self._reads = 0
         self._mutations = 0
         self._denied = 0
@@ -513,30 +515,32 @@ class InboundManager:
         context: SecurityContext,
         request: InboundPageRequest = DEFAULT_INBOUND_PAGE_REQUEST,
     ) -> InboundSourceViewPage:
-        await self._require(
-            context,
-            INBOUND_SOURCES_READ_PERMISSION,
-            resource="inbound-sources",
-            aggregate=True,
-        )
-        page = await self._sources.list(request)
-        await self._increment(reads=1)
-        return _source_page(page)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_READ_PERMISSION,
+                resource="inbound-sources",
+                aggregate=True,
+            )
+            page = await self._sources.list(request)
+            await self._increment(reads=1)
+            return _source_page(page)
 
     async def get_source(
         self,
         source_id: UUID,
         context: SecurityContext,
     ) -> InboundSourceView:
-        resource = _source_resource(source_id)
-        await self._require(
-            context,
-            INBOUND_SOURCES_READ_PERMISSION,
-            resource=resource,
-        )
-        source = await self._required_source(source_id)
-        await self._increment(reads=1)
-        return InboundSourceView.from_source(source)
+        with self._operations.operation():
+            resource = _source_resource(source_id)
+            await self._require(
+                context,
+                INBOUND_SOURCES_READ_PERMISSION,
+                resource=resource,
+            )
+            source = await self._required_source(source_id)
+            await self._increment(reads=1)
+            return InboundSourceView.from_source(source)
 
     async def create_source(
         self,
@@ -554,41 +558,42 @@ class InboundManager:
         requests_per_minute: int = 120,
         retry: InboundPublicationRetryPolicy | None = None,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_CREATE_PERMISSION,
-            resource="inbound-sources",
-            aggregate=True,
-        )
-        now = self._now()
-        source_id = self._source_id_factory()
-        if not isinstance(source_id, UUID):
-            raise TypeError("inbound source id factory must return UUID")
-        source = InboundEventSource(
-            id=source_id,
-            name=name,
-            display_name=display_name,
-            authentication=authentication,
-            event_types=event_types,
-            created_at=now,
-            updated_at=now,
-            created_by=context.principal,
-            max_body_bytes=max_body_bytes,
-            max_header_bytes=max_header_bytes,
-            timestamp_skew=timestamp_skew,
-            replay_retention=replay_retention,
-            max_concurrency=max_concurrency,
-            requests_per_minute=requests_per_minute,
-            retry=(InboundPublicationRetryPolicy() if retry is None else retry),
-            status=InboundEventSourceStatus.DISABLED,
-            disabled_at=now,
-        )
-        self._schemas.validate_source(source)
-        await self._sources.add(source)
-        await self._source_changed(None, source)
-        await self._increment(mutations=1)
-        await self._signal_source("create", source, context)
-        return InboundSourceView.from_source(source)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_CREATE_PERMISSION,
+                resource="inbound-sources",
+                aggregate=True,
+            )
+            now = self._now()
+            source_id = self._source_id_factory()
+            if not isinstance(source_id, UUID):
+                raise TypeError("inbound source id factory must return UUID")
+            source = InboundEventSource(
+                id=source_id,
+                name=name,
+                display_name=display_name,
+                authentication=authentication,
+                event_types=event_types,
+                created_at=now,
+                updated_at=now,
+                created_by=context.principal,
+                max_body_bytes=max_body_bytes,
+                max_header_bytes=max_header_bytes,
+                timestamp_skew=timestamp_skew,
+                replay_retention=replay_retention,
+                max_concurrency=max_concurrency,
+                requests_per_minute=requests_per_minute,
+                retry=(InboundPublicationRetryPolicy() if retry is None else retry),
+                status=InboundEventSourceStatus.DISABLED,
+                disabled_at=now,
+            )
+            self._schemas.validate_source(source)
+            await self._sources.add(source)
+            await self._source_changed(None, source)
+            await self._increment(mutations=1)
+            await self._signal_source("create", source, context)
+            return InboundSourceView.from_source(source)
 
     async def update_source(
         self,
@@ -607,65 +612,72 @@ class InboundManager:
         requests_per_minute: int | None = None,
         retry: InboundPublicationRetryPolicy | None = None,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_UPDATE_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        changes = {
-            field_name: value
-            for field_name, value in (
-                ("name", name),
-                ("display_name", display_name),
-                ("event_types", event_types),
-                ("max_body_bytes", max_body_bytes),
-                ("max_header_bytes", max_header_bytes),
-                ("timestamp_skew", timestamp_skew),
-                ("replay_retention", replay_retention),
-                ("max_concurrency", max_concurrency),
-                ("requests_per_minute", requests_per_minute),
-                ("retry", retry),
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_UPDATE_PERMISSION,
+                resource=_source_resource(source_id),
             )
-            if value is not None
-        }
-        if not changes:
-            raise ValueError("inbound source update requires at least one field")
-        if all(getattr(current, field_name) == value for field_name, value in changes.items()):
-            raise ValueError("inbound source update does not change any field")
-        updated = replace(
-            current,
-            name=current.name if name is None else name,
-            display_name=(current.display_name if display_name is None else display_name),
-            event_types=(current.event_types if event_types is None else event_types),
-            max_body_bytes=(current.max_body_bytes if max_body_bytes is None else max_body_bytes),
-            max_header_bytes=(
-                current.max_header_bytes if max_header_bytes is None else max_header_bytes
-            ),
-            timestamp_skew=(current.timestamp_skew if timestamp_skew is None else timestamp_skew),
-            replay_retention=(
-                current.replay_retention if replay_retention is None else replay_retention
-            ),
-            max_concurrency=(
-                current.max_concurrency if max_concurrency is None else max_concurrency
-            ),
-            requests_per_minute=(
-                current.requests_per_minute if requests_per_minute is None else requests_per_minute
-            ),
-            retry=current.retry if retry is None else retry,
-            updated_at=max(self._now(), current.updated_at),
-            revision=current.revision + 1,
-        )
-        self._schemas.validate_source(updated)
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source("update", updated, context)
-        return InboundSourceView.from_source(updated)
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            changes = {
+                field_name: value
+                for field_name, value in (
+                    ("name", name),
+                    ("display_name", display_name),
+                    ("event_types", event_types),
+                    ("max_body_bytes", max_body_bytes),
+                    ("max_header_bytes", max_header_bytes),
+                    ("timestamp_skew", timestamp_skew),
+                    ("replay_retention", replay_retention),
+                    ("max_concurrency", max_concurrency),
+                    ("requests_per_minute", requests_per_minute),
+                    ("retry", retry),
+                )
+                if value is not None
+            }
+            if not changes:
+                raise ValueError("inbound source update requires at least one field")
+            if all(getattr(current, field_name) == value for field_name, value in changes.items()):
+                raise ValueError("inbound source update does not change any field")
+            updated = replace(
+                current,
+                name=current.name if name is None else name,
+                display_name=(current.display_name if display_name is None else display_name),
+                event_types=(current.event_types if event_types is None else event_types),
+                max_body_bytes=(
+                    current.max_body_bytes if max_body_bytes is None else max_body_bytes
+                ),
+                max_header_bytes=(
+                    current.max_header_bytes if max_header_bytes is None else max_header_bytes
+                ),
+                timestamp_skew=(
+                    current.timestamp_skew if timestamp_skew is None else timestamp_skew
+                ),
+                replay_retention=(
+                    current.replay_retention if replay_retention is None else replay_retention
+                ),
+                max_concurrency=(
+                    current.max_concurrency if max_concurrency is None else max_concurrency
+                ),
+                requests_per_minute=(
+                    current.requests_per_minute
+                    if requests_per_minute is None
+                    else requests_per_minute
+                ),
+                retry=current.retry if retry is None else retry,
+                updated_at=max(self._now(), current.updated_at),
+                revision=current.revision + 1,
+            )
+            self._schemas.validate_source(updated)
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source("update", updated, context)
+            return InboundSourceView.from_source(updated)
 
     async def update_authentication(
         self,
@@ -675,37 +687,38 @@ class InboundManager:
         expected_revision: int,
         authentication: InboundAuthenticationPolicy,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_AUTHENTICATION_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        if current.status is not InboundEventSourceStatus.DISABLED:
-            raise InboundSourceConflictError(
-                "inbound authentication changes require a disabled source"
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_AUTHENTICATION_PERMISSION,
+                resource=_source_resource(source_id),
             )
-        if authentication == current.authentication:
-            raise ValueError("inbound authentication update requires a change")
-        updated = replace(
-            current,
-            authentication=authentication,
-            updated_at=max(self._now(), current.updated_at),
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source(
-            "update_authentication",
-            updated,
-            context,
-        )
-        return InboundSourceView.from_source(updated)
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            if current.status is not InboundEventSourceStatus.DISABLED:
+                raise InboundSourceConflictError(
+                    "inbound authentication changes require a disabled source"
+                )
+            if authentication == current.authentication:
+                raise ValueError("inbound authentication update requires a change")
+            updated = replace(
+                current,
+                authentication=authentication,
+                updated_at=max(self._now(), current.updated_at),
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source(
+                "update_authentication",
+                updated,
+                context,
+            )
+            return InboundSourceView.from_source(updated)
 
     async def rotate_hmac_key(
         self,
@@ -717,60 +730,63 @@ class InboundManager:
         predecessor_valid_until: datetime | None = None,
         lease_ttl: timedelta | None = None,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_ROTATE_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        authentication = current.authentication
-        if not isinstance(authentication, InboundHmacPolicy):
-            raise InboundSourceConflictError("only HMAC inbound sources support key rotation")
-        if not isinstance(secret_ref, SecretRef):
-            raise TypeError("inbound HMAC rotation requires SecretRef")
-        if secret_ref.version is None:
-            raise ValueError("inbound HMAC rotation requires an exact key version")
-        if secret_ref.canonical != authentication.secret_ref.canonical:
-            raise ValueError("inbound HMAC rotation must keep the secret identity")
-        if secret_ref.version == authentication.secret_ref.version:
-            raise ValueError("inbound HMAC rotation requires a new key version")
-
-        now = self._now()
-        valid_until = predecessor_valid_until
-        if current.status is InboundEventSourceStatus.ACTIVE and valid_until is None:
-            raise ValueError("active inbound HMAC rotation requires predecessor validity")
-        if valid_until is not None:
-            valid_until = _as_utc(
-                valid_until,
-                "inbound HMAC predecessor validity",
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_ROTATE_PERMISSION,
+                resource=_source_resource(source_id),
             )
-            if valid_until <= now:
-                raise ValueError("inbound HMAC predecessor validity must be in the future")
-            if valid_until > now + current.replay_retention:
-                raise ValueError("inbound HMAC predecessor validity exceeds replay retention")
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            authentication = current.authentication
+            if not isinstance(authentication, InboundHmacPolicy):
+                raise InboundSourceConflictError("only HMAC inbound sources support key rotation")
+            if not isinstance(secret_ref, SecretRef):
+                raise TypeError("inbound HMAC rotation requires SecretRef")
+            if secret_ref.version is None:
+                raise ValueError("inbound HMAC rotation requires an exact key version")
+            if secret_ref.canonical != authentication.secret_ref.canonical:
+                raise ValueError("inbound HMAC rotation must keep the secret identity")
+            if secret_ref.version == authentication.secret_ref.version:
+                raise ValueError("inbound HMAC rotation requires a new key version")
 
-        rotated = InboundHmacPolicy(
-            secret_ref=secret_ref,
-            scheme=authentication.scheme,
-            lease_ttl=(authentication.lease_ttl if lease_ttl is None else lease_ttl),
-            predecessor_secret_ref=(authentication.secret_ref if valid_until is not None else None),
-            predecessor_valid_until=valid_until,
-        )
-        updated = replace(
-            current,
-            authentication=rotated,
-            updated_at=max(now, current.updated_at),
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source("rotate_hmac_key", updated, context)
-        return InboundSourceView.from_source(updated)
+            now = self._now()
+            valid_until = predecessor_valid_until
+            if current.status is InboundEventSourceStatus.ACTIVE and valid_until is None:
+                raise ValueError("active inbound HMAC rotation requires predecessor validity")
+            if valid_until is not None:
+                valid_until = _as_utc(
+                    valid_until,
+                    "inbound HMAC predecessor validity",
+                )
+                if valid_until <= now:
+                    raise ValueError("inbound HMAC predecessor validity must be in the future")
+                if valid_until > now + current.replay_retention:
+                    raise ValueError("inbound HMAC predecessor validity exceeds replay retention")
+
+            rotated = InboundHmacPolicy(
+                secret_ref=secret_ref,
+                scheme=authentication.scheme,
+                lease_ttl=(authentication.lease_ttl if lease_ttl is None else lease_ttl),
+                predecessor_secret_ref=(
+                    authentication.secret_ref if valid_until is not None else None
+                ),
+                predecessor_valid_until=valid_until,
+            )
+            updated = replace(
+                current,
+                authentication=rotated,
+                updated_at=max(now, current.updated_at),
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source("rotate_hmac_key", updated, context)
+            return InboundSourceView.from_source(updated)
 
     async def disable_source(
         self,
@@ -779,32 +795,33 @@ class InboundManager:
         *,
         expected_revision: int,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_DISABLE_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        if current.status is not InboundEventSourceStatus.ACTIVE:
-            raise InboundSourceConflictError("only active inbound sources may be disabled")
-        now = max(self._now(), current.updated_at)
-        updated = replace(
-            current,
-            status=InboundEventSourceStatus.DISABLED,
-            updated_at=now,
-            disabled_at=now,
-            revoked_at=None,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source("disable", updated, context)
-        return InboundSourceView.from_source(updated)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_DISABLE_PERMISSION,
+                resource=_source_resource(source_id),
+            )
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            if current.status is not InboundEventSourceStatus.ACTIVE:
+                raise InboundSourceConflictError("only active inbound sources may be disabled")
+            now = max(self._now(), current.updated_at)
+            updated = replace(
+                current,
+                status=InboundEventSourceStatus.DISABLED,
+                updated_at=now,
+                disabled_at=now,
+                revoked_at=None,
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source("disable", updated, context)
+            return InboundSourceView.from_source(updated)
 
     async def enable_source(
         self,
@@ -813,32 +830,33 @@ class InboundManager:
         *,
         expected_revision: int,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_ENABLE_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        if current.status is not InboundEventSourceStatus.DISABLED:
-            raise InboundSourceConflictError("only disabled inbound sources may be enabled")
-        self._schemas.validate_source(current)
-        updated = replace(
-            current,
-            status=InboundEventSourceStatus.ACTIVE,
-            updated_at=max(self._now(), current.updated_at),
-            disabled_at=None,
-            revoked_at=None,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source("enable", updated, context)
-        return InboundSourceView.from_source(updated)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_ENABLE_PERMISSION,
+                resource=_source_resource(source_id),
+            )
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            if current.status is not InboundEventSourceStatus.DISABLED:
+                raise InboundSourceConflictError("only disabled inbound sources may be enabled")
+            self._schemas.validate_source(current)
+            updated = replace(
+                current,
+                status=InboundEventSourceStatus.ACTIVE,
+                updated_at=max(self._now(), current.updated_at),
+                disabled_at=None,
+                revoked_at=None,
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source("enable", updated, context)
+            return InboundSourceView.from_source(updated)
 
     async def revoke_source(
         self,
@@ -847,78 +865,82 @@ class InboundManager:
         *,
         expected_revision: int,
     ) -> InboundSourceView:
-        await self._require(
-            context,
-            INBOUND_SOURCES_REVOKE_PERMISSION,
-            resource=_source_resource(source_id),
-        )
-        current = await self._required_source(source_id)
-        _require_expected_revision(expected_revision)
-        if current.status is InboundEventSourceStatus.REVOKED:
-            raise InboundSourceConflictError("revoked inbound source is terminal")
-        now = max(self._now(), current.updated_at)
-        updated = replace(
-            current,
-            status=InboundEventSourceStatus.REVOKED,
-            updated_at=now,
-            revoked_at=now,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_source(
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._source_changed(current, updated)
-        await self._increment(mutations=1)
-        await self._signal_source("revoke", updated, context)
-        return InboundSourceView.from_source(updated)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_SOURCES_REVOKE_PERMISSION,
+                resource=_source_resource(source_id),
+            )
+            current = await self._required_source(source_id)
+            _require_expected_revision(expected_revision)
+            if current.status is InboundEventSourceStatus.REVOKED:
+                raise InboundSourceConflictError("revoked inbound source is terminal")
+            now = max(self._now(), current.updated_at)
+            updated = replace(
+                current,
+                status=InboundEventSourceStatus.REVOKED,
+                updated_at=now,
+                revoked_at=now,
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_source(
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._source_changed(current, updated)
+            await self._increment(mutations=1)
+            await self._signal_source("revoke", updated, context)
+            return InboundSourceView.from_source(updated)
 
     async def list_events(
         self,
         context: SecurityContext,
         request: InboundPageRequest = DEFAULT_INBOUND_PAGE_REQUEST,
     ) -> InboundEventViewPage:
-        await self._require(
-            context,
-            INBOUND_EVENTS_READ_PERMISSION,
-            resource="inbound-events",
-            aggregate=True,
-        )
-        page = await self._events.list(request)
-        await self._increment(reads=1)
-        return _event_page(page)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_EVENTS_READ_PERMISSION,
+                resource="inbound-events",
+                aggregate=True,
+            )
+            page = await self._events.list(request)
+            await self._increment(reads=1)
+            return _event_page(page)
 
     async def get_event(
         self,
         accepted_event_id: UUID,
         context: SecurityContext,
     ) -> InboundEventView:
-        await self._require(
-            context,
-            INBOUND_EVENTS_READ_PERMISSION,
-            resource=_event_resource(accepted_event_id),
-        )
-        event = await self._required_event(accepted_event_id)
-        await self._increment(reads=1)
-        return InboundEventView.from_event(event)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_EVENTS_READ_PERMISSION,
+                resource=_event_resource(accepted_event_id),
+            )
+            event = await self._required_event(accepted_event_id)
+            await self._increment(reads=1)
+            return InboundEventView.from_event(event)
 
     async def get_receipt(
         self,
         receipt_id: UUID,
         context: SecurityContext,
     ) -> InboundReceiptView:
-        await self._require(
-            context,
-            INBOUND_RECEIPTS_READ_PERMISSION,
-            resource=_receipt_resource(receipt_id),
-        )
-        if not isinstance(receipt_id, UUID):
-            raise TypeError("inbound receipt id must be UUID")
-        receipt = await self._events.get_receipt(receipt_id)
-        if receipt is None:
-            raise InboundEventNotFoundError("inbound receipt was not found")
-        await self._increment(reads=1)
-        return InboundReceiptView.from_receipt(receipt)
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_RECEIPTS_READ_PERMISSION,
+                resource=_receipt_resource(receipt_id),
+            )
+            if not isinstance(receipt_id, UUID):
+                raise TypeError("inbound receipt id must be UUID")
+            receipt = await self._events.get_receipt(receipt_id)
+            if receipt is None:
+                raise InboundEventNotFoundError("inbound receipt was not found")
+            await self._increment(reads=1)
+            return InboundReceiptView.from_receipt(receipt)
 
     async def redrive_event(
         self,
@@ -927,53 +949,58 @@ class InboundManager:
         *,
         scheduled_at: datetime | None = None,
     ) -> InboundRedriveResult:
-        await self._require(
-            context,
-            INBOUND_REDRIVE_PERMISSION,
-            resource=_event_resource(accepted_event_id),
-        )
-        result = await self._recovery.redrive(
-            accepted_event_id,
-            context,
-            scheduled_at=scheduled_at,
-        )
-        await self._increment(mutations=1)
-        return result
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_REDRIVE_PERMISSION,
+                resource=_event_resource(accepted_event_id),
+            )
+            result = await self._recovery.redrive(
+                accepted_event_id,
+                context,
+                scheduled_at=scheduled_at,
+            )
+            await self._increment(mutations=1)
+            return result
 
     async def snapshot(
         self,
         context: SecurityContext,
     ) -> InboundManagerSnapshot:
-        await self._require(
-            context,
-            INBOUND_HEALTH_READ_PERMISSION,
-            resource="inbound-health",
-            aggregate=True,
-        )
-        sources = await self._sources.snapshot()
-        events = await self._events.snapshot()
-        replay = await self._replay.snapshot()
-        recovery = await self._recovery.snapshot()
-        schemas = self._schemas.snapshot()
-        async with self._lock:
-            self._reads += 1
-            return InboundManagerSnapshot(
-                closed=self._closed,
-                reads=self._reads,
-                mutations=self._mutations,
-                denied=self._denied,
-                conflicts=self._conflicts,
-                audit_failures=self._audit_failures,
-                observation_failures=self._observation_failures,
-                machine_administration_enabled=(self._config.machine_administration_enabled),
-                sources=sources,
-                events=events,
-                replay=replay,
-                recovery=recovery,
-                schemas=schemas,
+        with self._operations.operation():
+            await self._require(
+                context,
+                INBOUND_HEALTH_READ_PERMISSION,
+                resource="inbound-health",
+                aggregate=True,
             )
+            sources = await self._sources.snapshot()
+            events = await self._events.snapshot()
+            replay = await self._replay.snapshot()
+            recovery = await self._recovery.snapshot()
+            schemas = self._schemas.snapshot()
+            async with self._lock:
+                self._reads += 1
+                return InboundManagerSnapshot(
+                    closed=self._closed,
+                    reads=self._reads,
+                    mutations=self._mutations,
+                    denied=self._denied,
+                    conflicts=self._conflicts,
+                    audit_failures=self._audit_failures,
+                    observation_failures=self._observation_failures,
+                    machine_administration_enabled=(self._config.machine_administration_enabled),
+                    sources=sources,
+                    events=events,
+                    replay=replay,
+                    recovery=recovery,
+                    schemas=schemas,
+                )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 

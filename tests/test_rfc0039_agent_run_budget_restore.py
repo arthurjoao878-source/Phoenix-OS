@@ -113,20 +113,22 @@ def test_initial_model_turn_boundary_restores_created_without_consuming_budget()
     assert machine.budget.snapshot() == snapshot
 
 
-def test_model_turn_boundary_restore_rejects_non_boundary_budget_shape() -> None:
+def test_model_turn_boundary_restore_keeps_a_discarded_proposal_spent() -> None:
     snapshot = _snapshot(
         steps=3,
         model_turns=2,
         tool_calls=1,
     )
 
-    with pytest.raises(AgentStateConflictError):
-        AgentRunStateMachine.restore_model_turn_boundary(
-            _RUN_ID,
-            AgentLimits(),
-            budget=snapshot,
-            restored_at=_START + timedelta(minutes=5),
-        )
+    machine = AgentRunStateMachine.restore_model_turn_boundary(
+        _RUN_ID,
+        AgentLimits(),
+        budget=snapshot,
+        restored_at=_START + timedelta(minutes=5),
+    )
+
+    assert machine.status is AgentRunStatus.VALIDATING_RESULT
+    assert machine.budget.snapshot() == snapshot
 
 
 def test_normal_state_machine_constructor_still_starts_with_zero_usage() -> None:

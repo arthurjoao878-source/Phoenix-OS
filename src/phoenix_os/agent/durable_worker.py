@@ -26,6 +26,7 @@ from phoenix_os.agent.durable_reliability import (
     ReliabilityFaultPoint,
 )
 from phoenix_os.agent.errors import AgentCodecError, AgentStateConflictError
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 MAX_RECOVERY_WORKER_PAGE_SIZE = MAX_RECOVERY_CANDIDATE_PAGE
 MAX_RECOVERY_WORKER_CANDIDATES = MAX_RECOVERY_CANDIDATE_PAGE * 16
@@ -338,7 +339,7 @@ class BoundedDurableRecoveryWorker(DurableRecoveryWorker):
         self._fault_injector = selected_fault_injector
         self._state = DurableRecoveryWorkerState.CREATED
         self._stop_requested = asyncio.Event()
-        self._closed_event = asyncio.Event()
+        self._shutdown: asyncio.Task[None] | None = None
         self._active_pass: asyncio.Task[object] | None = None
         self._active_assessments = 0
         self._passes_started = 0
@@ -452,28 +453,21 @@ class BoundedDurableRecoveryWorker(DurableRecoveryWorker):
             )
 
     async def close(self) -> None:
-        """Stop admission, drain one active pass, cancel finitely, and close once."""
-
         current = asyncio.current_task()
-        wait_for_existing_close = False
         async with self._lock:
-            if self._state is DurableRecoveryWorkerState.CLOSED:
-                return
-            if self._state is DurableRecoveryWorkerState.CLOSING:
-                wait_for_existing_close = True
-                active = None
-            else:
+            if self._active_pass is not None and self._active_pass is current:
+                raise ShutdownUnconfirmedError("active pass cannot close its own worker")
+            if self._shutdown is None:
                 self._state = DurableRecoveryWorkerState.CLOSING
                 self._stop_requested.set()
-                active = self._active_pass
+                self._shutdown = asyncio.create_task(self._close_owned(self._active_pass))
+                self._shutdown.add_done_callback(_consume_task)
+            task = self._shutdown
+        await asyncio.shield(task)
 
-        if wait_for_existing_close:
-            await self._closed_event.wait()
-            return
-
-        failure: BaseException | None = None
+    async def _close_owned(self, active: asyncio.Task[object] | None) -> None:
         try:
-            if active is not None and active is not current:
+            if active is not None:
                 done, pending = await asyncio.wait(
                     {active},
                     timeout=self._configuration.shutdown_grace.total_seconds(),
@@ -483,35 +477,25 @@ class BoundedDurableRecoveryWorker(DurableRecoveryWorker):
                         self._forced_cancellations += len(pending)
                     for task in pending:
                         task.cancel()
-                    _done, stubborn = await asyncio.wait(
+                    cancelled, stubborn = await asyncio.wait(
                         pending,
                         timeout=self._configuration.cancellation_grace.total_seconds(),
                     )
                     for task in stubborn:
                         task.add_done_callback(_consume_task)
+                    if stubborn:
+                        raise ShutdownUnconfirmedError("durable worker pass did not drain")
+                    for task in cancelled:
+                        if not task.cancelled():
+                            task.result()
                 for task in done:
-                    try:
+                    if not task.cancelled():
                         task.result()
-                    except (Exception, asyncio.CancelledError) as exception:
-                        failure = exception
-        except (Exception, asyncio.CancelledError) as exception:
-            failure = exception
-            if active is not None and active is not current and not active.done():
-                active.cancel()
-                active.add_done_callback(_consume_task)
-
-        try:
             await self._coordinator.close()
         except (Exception, asyncio.CancelledError) as exception:
-            if failure is None:
-                failure = exception
-        finally:
-            async with self._lock:
-                self._state = DurableRecoveryWorkerState.CLOSED
-                self._closed_event.set()
-
-        if failure is not None:
-            raise failure
+            raise ShutdownUnconfirmedError("durable worker shutdown not confirmed") from exception
+        async with self._lock:
+            self._state = DurableRecoveryWorkerState.CLOSED
 
     async def _run_pass(self, accumulator: _PassAccumulator) -> None:
         after: DurableAgentRunId | None = None

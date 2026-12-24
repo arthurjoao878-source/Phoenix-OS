@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
@@ -580,3 +581,30 @@ async def test_stop_from_created_closes_owned_core_services() -> None:
     assert capabilities.closed is True
     with pytest.raises(RuntimeStateError):
         await runtime.start()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_shutdown_preserves_lower_resources() -> None:
+    from phoenix_os.runtime.errors import ShutdownUnconfirmedError
+
+    calls = []
+
+    async def lower(context: Any) -> None:
+        calls.append("lower")
+
+    async def upper(context: Any) -> None:
+        calls.append("upper")
+        raise ShutdownUnconfirmedError("fixture")
+
+    runtime, _, _ = make_runtime(
+        components=(
+            ComponentSpec("lower", HookComponent(stop=lower)),
+            ComponentSpec("upper", HookComponent(stop=upper)),
+        )
+    )
+    await runtime.start()
+    for _ in range(2):
+        with pytest.raises(RuntimeStopError):
+            await runtime.stop()
+    assert calls == ["upper", "upper"]
+    assert (await runtime.snapshot()).active_components == ("lower", "upper")

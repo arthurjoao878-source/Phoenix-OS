@@ -54,12 +54,13 @@ from phoenix_os.agent.contracts import (
 from phoenix_os.agent.durable_attempts import DurableExecutionAttemptRecorder
 from phoenix_os.agent.durable_contracts import (
     CheckpointNextOperation,
+    ExecutionAttemptId,
     ExecutionAttemptStatus,
 )
 from phoenix_os.agent.durable_live_tool import DurableToolBindingProvider
 from phoenix_os.agent.execution import BoundedAgentExecutor
 from phoenix_os.agent.loop import AgentToolExecutionDriver
-from phoenix_os.agent.state import AgentCancellationToken
+from phoenix_os.agent.state import AgentBudgetSnapshot, AgentCancellationToken
 from phoenix_os.agent.tools import (
     ToolDescriptor,
     ToolFinalAdmissionContext,
@@ -164,6 +165,21 @@ class _FakeBinding:
         self.invocation = invocation
         self.descriptor = descriptor
         self.lease = object()
+        self.checkpoint = SimpleNamespace(
+            metadata=SimpleNamespace(
+                budget=AgentBudgetSnapshot(
+                    steps=1,
+                    model_turns=1,
+                    tool_calls=0,
+                    model_output_bytes=0,
+                    tool_result_bytes=0,
+                    input_tokens=0,
+                    output_tokens=0,
+                    started_at=_NOW,
+                    deadline=_NOW + timedelta(minutes=2),
+                )
+            )
+        )
         self.external_request_digest = object()
         self.ready_calls = 0
 
@@ -220,7 +236,7 @@ class _Recorder:
 class _FakeGate:
     def __init__(self, binding: _FakeBinding) -> None:
         self.binding = binding
-        self.attempt_id = object()
+        self.attempt_id = ExecutionAttemptId()
         self.started_checkpoint: object | None = None
         self.calls = 0
 
@@ -428,6 +444,7 @@ async def test_patch_runtime_specialized_driver_applies_real_effect(
         step_id: AgentStepId,
         call_id: ToolCallId,
         pre_effect_validator: Callable[[], None],
+        attempt_token: UUID,
     ) -> CheckoutPatchPhysicalCommitResult:
         return real_physical_commit(
             adapter,
@@ -438,6 +455,7 @@ async def test_patch_runtime_specialized_driver_applies_real_effect(
             step_id=step_id,
             call_id=call_id,
             pre_effect_validator=pre_effect_validator,
+            attempt_token=attempt_token,
             _physical_backend=physical_backend,
             _security_backend=security_backend,
         )

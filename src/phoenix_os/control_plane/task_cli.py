@@ -13,11 +13,20 @@ import getpass
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, TextIO, cast, runtime_checkable
 from uuid import UUID
 
+from phoenix_os.agent.checkout_workspace import canonical_checkout_logical_path
+from phoenix_os.agent.errors import (
+    AgentAdministrationAccessDeniedError,
+    AgentAuthorizationRejectedError,
+    AgentError,
+    AgentServiceUnavailableError,
+    AgentStateConflictError,
+)
 from phoenix_os.control_plane.operator_configuration import (
     OperatorConfiguration,
     OperatorConfigurationAbsentError,
@@ -32,7 +41,11 @@ from phoenix_os.control_plane.task_resume_context_resupply import (
     TaskResumeContextResupply,
     decode_task_resume_context_resupply,
 )
-from phoenix_os.control_plane.task_runtime_bridge import TaskStatusSummary
+from phoenix_os.control_plane.task_resume_refusal import TaskResumeRefusedError
+from phoenix_os.control_plane.task_runtime_bridge import (
+    TaskRuntimeBridgeValidationError,
+    TaskStatusSummary,
+)
 
 MAX_TASK_INPUT_BYTES = 65_536
 MAX_TASK_RUN_ID_LENGTH = 128
@@ -67,6 +80,7 @@ class TaskRuntimeBridge(Protocol):
         profile: OperatorProfileConfiguration,
         workspace: OperatorWorkspaceConfiguration,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskRunSummary: ...
 
     def status(
@@ -92,6 +106,30 @@ class TaskRuntimeBridge(Protocol):
     ) -> TaskRunSummary: ...
 
 
+@runtime_checkable
+class InterruptedTaskRecoveryBridge(Protocol):
+    def recover(
+        self, *, configuration: OperatorConfiguration, run_id: str, expected_version: int
+    ) -> TaskRunSummary: ...
+
+
+@runtime_checkable
+class TaskTextResumeBridge(Protocol):
+    """Resume bridge that rebuilds the reviewed context from the exact task text."""
+
+    @property
+    def accepts_resume_task_text(self) -> bool: ...
+
+    def resume(
+        self,
+        *,
+        configuration: OperatorConfiguration,
+        run_id: str,
+        context_resupply: TaskResumeContextResupply | None = None,
+        task_text: str | None = None,
+    ) -> TaskRunSummary: ...
+
+
 class _UnavailableTaskRuntimeBridge:
     """Fail closed until the reviewed integrated-runtime composition is bound."""
 
@@ -102,8 +140,9 @@ class _UnavailableTaskRuntimeBridge:
         profile: OperatorProfileConfiguration,
         workspace: OperatorWorkspaceConfiguration,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskRunSummary:
-        del configuration, profile, workspace, task_text
+        del configuration, profile, workspace, task_text, require_read
         raise TaskRuntimeUnavailableError()
 
     def status(
@@ -157,6 +196,12 @@ def add_task_commands(commands: Any) -> None:
     run.add_argument("--config", required=True, help="explicit TOML configuration path")
     run.add_argument("--profile", required=True, help="configured execution profile")
     run.add_argument("--workspace", required=True, help="configured workspace")
+    run.add_argument(
+        "--require-read",
+        metavar="LOGICAL_PATH",
+        # Always refused: no durable enforcement exists yet, so it is not advertised.
+        help=argparse.SUPPRESS,
+    )
 
     status = task_commands.add_parser("status", help="show bounded content-free task status")
     status.add_argument("run_id")
@@ -166,7 +211,16 @@ def add_task_commands(commands: Any) -> None:
     cancel.add_argument("run_id")
     cancel.add_argument("--config", required=True, help="explicit TOML configuration path")
 
-    resume = task_commands.add_parser("resume", help="resume through durable recovery")
+    recover = task_commands.add_parser(
+        "recover", help="mark interrupted model outcome unknown; never resume"
+    )
+    recover.add_argument("run_id")
+    recover.add_argument("--expected-version", required=True, type=int)
+    recover.add_argument("--config", required=True, help="explicit TOML configuration path")
+
+    resume = task_commands.add_parser(
+        "resume", help="resume a stopped task after typing its exact text again"
+    )
     resume.add_argument("run_id")
     resume.add_argument("--config", required=True, help="explicit TOML configuration path")
 
@@ -183,13 +237,34 @@ def run_task_command(arguments: argparse.Namespace) -> int:
             if profile.workspace_name != workspace.workspace_name:
                 raise TaskCliError()
             configuration.model(profile.model_name)
+            require_read = getattr(arguments, "require_read", None)
+            if require_read is not None:
+                try:
+                    canonical = canonical_checkout_logical_path(require_read)
+                except (TypeError, ValueError) as exception:
+                    raise TaskCliError() from exception
+                if canonical != require_read or not any(
+                    canonical == prefix or canonical.startswith(prefix + "/")
+                    for prefix in workspace.read_prefixes
+                ):
+                    raise TaskCliError()
             task_text = _read_task_input()
-            summary = _task_runtime_bridge().run(
-                configuration=configuration,
-                profile=profile,
-                workspace=workspace,
-                task_text=task_text,
-            )
+            bridge = _task_runtime_bridge()
+            if require_read is None:
+                summary = bridge.run(
+                    configuration=configuration,
+                    profile=profile,
+                    workspace=workspace,
+                    task_text=task_text,
+                )
+            else:
+                summary = bridge.run(
+                    configuration=configuration,
+                    profile=profile,
+                    workspace=workspace,
+                    task_text=task_text,
+                    require_read=require_read,
+                )
             _print_summary(summary)
             return 0
 
@@ -210,9 +285,30 @@ def run_task_command(arguments: argparse.Namespace) -> int:
                 )
             )
             return 0
+        if arguments.task_command == "recover":
+            version = arguments.expected_version
+            if not 1 <= version <= 2**63 - 1:
+                raise TaskCliError()
+            bridge = _task_runtime_bridge()
+            if not isinstance(bridge, InterruptedTaskRecoveryBridge):
+                raise TaskRuntimeUnavailableError()
+            _print_summary(
+                bridge.recover(configuration=configuration, run_id=run_id, expected_version=version)
+            )
+            return 0
         if arguments.task_command == "resume":
             bridge = _task_runtime_bridge()
-            if getattr(bridge, "requires_resume_context_resupply", False):
+            if (
+                sys.stdin.isatty()
+                and isinstance(bridge, TaskTextResumeBridge)
+                and bridge.accepts_resume_task_text
+            ):
+                summary = bridge.resume(
+                    configuration=configuration,
+                    run_id=run_id,
+                    task_text=_read_task_input(),
+                )
+            elif getattr(bridge, "requires_resume_context_resupply", False):
                 context_resupply = _read_resume_context_resupply()
                 summary = bridge.resume(
                     configuration=configuration,
@@ -236,9 +332,34 @@ def run_task_command(arguments: argparse.Namespace) -> int:
     except OperatorConfigurationError:
         print("phoenix: configuration invalid", file=sys.stderr)
         return 3
-    except (KeyError, TaskCliError, TaskResumeContextCodecError, UnicodeError):
+    except (
+        KeyError,
+        TaskCliError,
+        TaskResumeContextCodecError,
+        TaskRuntimeBridgeValidationError,
+        UnicodeError,
+    ):
         print("phoenix: task request invalid", file=sys.stderr)
         return 3
+    except (
+        PermissionError,
+        AgentAuthorizationRejectedError,
+        AgentAdministrationAccessDeniedError,
+    ):
+        print("phoenix: task authorization rejected", file=sys.stderr)
+        return 4
+    except TaskResumeRefusedError as exception:
+        print(f"phoenix: task not resumed: {exception.reason.value}", file=sys.stderr)
+        return 4
+    except AgentStateConflictError:
+        print("phoenix: task state conflict", file=sys.stderr)
+        return 4
+    except AgentServiceUnavailableError:
+        print("phoenix: task runtime unavailable", file=sys.stderr)
+        return 6
+    except AgentError:
+        print("phoenix: task operation rejected", file=sys.stderr)
+        return 4
     except (EOFError, KeyboardInterrupt):
         print("phoenix: task input cancelled", file=sys.stderr)
         return 3
@@ -285,6 +406,14 @@ def _read_task_input() -> str:
         encoded = text.encode("utf-8")
         if len(encoded) > MAX_TASK_INPUT_BYTES:
             raise TaskCliError()
+        if any(unicodedata.category(character) == "Cc" and character != "\t" for character in text):
+            # Hidden input shows nothing, so a failed Ctrl+V would otherwise go unnoticed.
+            print(
+                "phoenix: the task text has control characters; type it instead of pasting",
+                file=sys.stderr,
+            )
+            raise TaskCliError()
+        print(f"Task text received: {len(text)} characters", file=sys.stderr)
     else:
         text = _read_bounded_text(stream)
 

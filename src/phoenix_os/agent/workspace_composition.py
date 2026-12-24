@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from phoenix_os.agent.errors import AgentServiceUnavailableError
-from phoenix_os.agent.workspace_administration import AgentWorkspaceAdministration
+from phoenix_os.agent.workspace_administration import (
+    AgentWorkspaceAdministration,
+    _WorkspaceAdministrationDrain,
+)
 from phoenix_os.agent.workspace_authorization import PolicyEngineWorkspaceAuthorizer
 from phoenix_os.agent.workspace_backing import (
     InMemoryWorkspaceBackingAdapter,
@@ -70,6 +74,7 @@ class AgentWorkspaceRuntimeService:
         core: AgentWorkspaceService,
         owner: AgentWorkspaceRuntimeOwner,
         transfer: AgentWorkspaceTransferRuntime | None,
+        administration_drain: _WorkspaceAdministrationDrain | None = None,
     ) -> None:
         if not isinstance(core, AgentWorkspaceService):
             raise TypeError("core must be AgentWorkspaceService")
@@ -83,8 +88,15 @@ class AgentWorkspaceRuntimeService:
         self._core = core
         self._owner = owner
         self._transfer = transfer
+        self._administration_drain = administration_drain
         self._started = False
         self._closed = False
+        self._closing = False
+        self._close_lock = asyncio.Lock()
+
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._closed
 
     @property
     def closed(self) -> bool:
@@ -101,7 +113,7 @@ class AgentWorkspaceRuntimeService:
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
-        if self._closed or self._core.closed or not self._owner.running:
+        if self._closed or self._closing or self._core.closed or not self._owner.running:
             raise AgentServiceUnavailableError()
         if self._started:
             return
@@ -113,11 +125,22 @@ class AgentWorkspaceRuntimeService:
         await self.close()
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._started = False
-        await self._core.close()
+        if self._administration_drain is not None:
+            self._administration_drain.check_drain()
+        self._core.request_drain()
+        if self._administration_drain is not None:
+            self._administration_drain.request_drain()
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closing = True
+            self._started = False
+            if self._transfer is not None:
+                await self._transfer.close()
+            if self._administration_drain is not None:
+                await self._administration_drain.drain()
+            await self._core.close()
+            self._closed = True
 
     async def list(
         self,
@@ -298,10 +321,12 @@ def create_agent_workspace_runtime_stack(
             observer=observer,
         )
 
+    administration_drain = _WorkspaceAdministrationDrain()
     service = AgentWorkspaceRuntimeService(
         core=core,
         owner=owner,
         transfer=transfer,
+        administration_drain=administration_drain,
     )
     administration = AgentWorkspaceAdministration(
         runtime=service,
@@ -309,6 +334,7 @@ def create_agent_workspace_runtime_stack(
         authorizer=authorizer,
         observer=observer,
         operation_timeout=configuration.operation_timeout,
+        drain=administration_drain,
     )
 
     components: tuple[ComponentSpec, ...] = (

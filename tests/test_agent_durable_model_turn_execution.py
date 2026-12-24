@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -42,12 +43,14 @@ from phoenix_os.agent.durable_model_turn_execution import (
     DurableModelTurnExecutionResult,
     execute_durable_model_turn,
 )
+from phoenix_os.agent.durable_sqlite import SQLiteDurableRunStore
 from phoenix_os.agent.errors import (
     AgentAuthorizationRejectedError,
     AgentCancelledError,
     AgentLimitExceededError,
     AgentMalformedProposalError,
     AgentServiceUnavailableError,
+    AgentStateConflictError,
     AgentTimeoutError,
 )
 from phoenix_os.agent.execution import BoundedAgentExecutor
@@ -514,5 +517,77 @@ async def test_post_start_known_failures_persist_terminal_failed(
         assert attempt.error_code == error_code
         assert attempt.indeterminate_reason is None
         assert current.status is DurableRunStatus.PAUSED_OPERATOR
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("case", ["renewed", "expired", "released", "replaced"])
+async def test_model_outcome_revalidates_renewed_lease(
+    tmp_path: Path, backend: str, case: str
+) -> None:
+    store: InMemoryDurableRunStore | SQLiteDurableRunStore = (
+        InMemoryDurableRunStore()
+        if backend == "memory"
+        else SQLiteDurableRunStore(tmp_path / "lease.sqlite3")
+    )
+    checkpoint = _checkpoint()
+    await store.create(checkpoint)
+    manager = store.lease_manager
+    lease = await manager.acquire(DURABLE_RUN_ID, owner_id="s5-outcome-worker", now=LEASE_TIME)
+    turn = _turn()
+    binding = DurableModelTurnAttemptBinding(
+        checkpoint=checkpoint, lease=lease, turn=turn, inference_request=_inference(turn)
+    )
+    recorder = StoreBackedDurableExecutionAttemptRecorder(store=store, lease_manager=manager)
+    now = OUTCOME_TIME
+
+    def clock() -> datetime:
+        return now
+
+    class RenewingAdapter(_FinalAdapter):
+        async def complete_turn(self, request: AgentModelTurnRequest) -> AgentModelTurnResult:
+            nonlocal now
+            renewed = await manager.renew(lease, now=LEASE_TIME + timedelta(seconds=20))
+            now = LEASE_TIME + timedelta(seconds=35)
+            if case in {"released", "replaced"}:
+                await manager.release(renewed, now=LEASE_TIME + timedelta(seconds=25))
+            if case == "replaced":
+                await manager.acquire(
+                    DURABLE_RUN_ID, owner_id="replacement", now=LEASE_TIME + timedelta(seconds=25)
+                )
+            if case == "expired":
+                now = renewed.expires_at
+            assert not lease.active_at(now)
+            return await super().complete_turn(request)
+
+    async def execute() -> DurableModelTurnExecutionResult:
+        return await execute_durable_model_turn(
+            binding,
+            recorder,
+            BoundedAgentExecutor(clock=clock),
+            RenewingAdapter(),
+            timeout_seconds=90,
+            cancellation_grace=0.1,
+            cancellation=AgentCancellationToken(),
+            prepare_time=PREPARE_TIME,
+            clock=clock,
+        )
+
+    try:
+        if case == "renewed":
+            result = await execute()
+            assert result.checkpoint.metadata.next_operation is CheckpointNextOperation.COMPLETE
+            expected = ExecutionAttemptStatus.SUCCEEDED
+        else:
+            with pytest.raises(AgentStateConflictError):
+                await execute()
+            expected = ExecutionAttemptStatus.STARTED
+        current = await store.get_current(DURABLE_RUN_ID)
+        assert current is not None
+        attempt = current.metadata.active_attempt
+        assert attempt is not None and attempt.status is expected
+        assert current.sequence.value == (4 if case == "renewed" else 3)
     finally:
         await store.close()

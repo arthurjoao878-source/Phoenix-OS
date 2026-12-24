@@ -13,8 +13,10 @@ import getpass
 import hashlib
 import json
 import sys
+import threading
 from collections.abc import Coroutine
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
@@ -43,6 +45,10 @@ from phoenix_os.agent.checkout_agent_tools import (
 from phoenix_os.agent.checkout_authorization import PolicyEngineCheckoutWorkspaceAuthorizer
 from phoenix_os.agent.checkout_patch_agent_tool import CHECKOUT_PATCH_TOOL_ID
 from phoenix_os.agent.checkout_patch_preparation import MAX_CHECKOUT_PATCH_DIFF_BYTES
+from phoenix_os.agent.checkout_read_context import (
+    CONTEXT_TRANSFORM_METADATA_KEY,
+    CONTEXT_TRANSFORM_VERSION,
+)
 from phoenix_os.agent.checkout_workspace import RegisteredDevelopmentCheckoutAdapter
 from phoenix_os.agent.configuration import AgentServiceConfiguration, AgentToolConfiguration
 from phoenix_os.agent.contracts import AgentId, AgentLimits, AgentRunId, ToolId
@@ -50,6 +56,7 @@ from phoenix_os.agent.durable_compatibility import (
     StaticDurableCompatibilityValidator,
     create_ollama_metadata_only_durable_compatibility_policy,
 )
+from phoenix_os.agent.durable_contracts import DurableRunStatus
 from phoenix_os.agent.durable_sqlite import CheckoutRegistrationIdentity, SQLiteDurableRunStore
 from phoenix_os.agent.errors import AgentApprovalRejectedError
 from phoenix_os.agent.registry import ToolRegistry
@@ -73,16 +80,28 @@ from phoenix_os.control_plane.operator_configuration import (
 )
 from phoenix_os.control_plane.operator_contracts import ControlPlaneOperatorRegistry
 from phoenix_os.control_plane.operator_state import StateControlPlaneOperatorRegistry
+from phoenix_os.control_plane.task_failure_reason import TaskFailureReason
 from phoenix_os.control_plane.task_http import ServerOwnedControlPlaneTaskHttpAdministration
+from phoenix_os.control_plane.task_interrupted_recovery import mark_interrupted_model
 from phoenix_os.control_plane.task_resume_context_resupply import TaskResumeContextResupply
-from phoenix_os.control_plane.task_runtime_bridge import TaskStatusSummary
+from phoenix_os.control_plane.task_runtime_bridge import (
+    TaskExecutionAuthority,
+    TaskRuntimeBridgeValidationError,
+    TaskStatusSummary,
+    project_authorized_durable_task_status,
+)
 from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
 )
-from phoenix_os.inference.configuration import InferenceProviderConfiguration
+from phoenix_os.inference.configuration import (
+    InferenceProviderConfiguration,
+    InferenceServiceConfiguration,
+)
 from phoenix_os.inference.ollama import (
     OllamaModelBinding,
     OllamaModelProvider,
+    OllamaNativeToolBinding,
+    OllamaTransportLimits,
 )
 from phoenix_os.integrated_agent.checkout_durable_history import (
     create_integrated_checkout_durable_history_validator,
@@ -134,10 +153,49 @@ def _read_operator_confirmation(prompt: str, expected: str) -> bool:
         raise ValueError("approval confirmation token must be canonical")
     sys.stderr.write(prompt)
     sys.stderr.flush()
-    supplied = sys.stdin.readline()
+    stream = sys.stdin
+    try:
+        # A terminal gets its own reader, so an abandoned wait cannot lock the process stdin.
+        if stream.isatty():
+            stream = open(stream.fileno(), encoding="utf-8", errors="replace", closefd=False)
+    except (AttributeError, OSError, ValueError):
+        stream = sys.stdin
+    supplied = stream.readline()
     if not supplied or len(supplied) > 64:
         return False
     return supplied.rstrip("\r\n") == expected
+
+
+async def _await_operator_confirmation(prompt: str, expected: str, *, window: timedelta) -> bool:
+    """Wait for one typed confirmation without stopping the runtime around it."""
+
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[bool] = loop.create_future()
+
+    def deliver(confirmed: bool) -> None:
+        if not answer.done():
+            answer.set_result(confirmed)
+
+    def read() -> None:
+        try:
+            confirmed = _read_operator_confirmation(prompt, expected)
+        except Exception:
+            confirmed = False
+        try:
+            loop.call_soon_threadsafe(deliver, confirmed)
+        except RuntimeError:
+            pass  # The run already ended, so nobody is waiting for this answer.
+
+    seconds = max(window.total_seconds(), 0)
+    sys.stderr.write(f"\nPhoenix waits up to {int(seconds)} seconds for this answer.\n")
+    sys.stderr.flush()
+    threading.Thread(target=read, name="phoenix-operator-confirmation", daemon=True).start()
+    try:
+        return await asyncio.wait_for(answer, timeout=seconds)
+    except TimeoutError:
+        sys.stderr.write("\nphoenix: no answer in time; nothing was approved\n")
+        sys.stderr.flush()
+        return False
 
 
 def _terminal_safe_review_text(value: str) -> str:
@@ -163,6 +221,55 @@ def _terminal_safe_review_text(value: str) -> str:
     return "".join(rendered)
 
 
+def _show_model_answer(answer: str) -> None:
+    """Show untrusted model text on stderr; stdout keeps only the content-free summary."""
+
+    # The per-line prefix keeps model text from imitating Phoenix markers or prompts.
+    lines = _terminal_safe_review_text(answer.replace("\r\n", "\n")).split("\n")
+    sys.stderr.write("\n--- BEGIN MODEL ANSWER (UNTRUSTED) ---\n")
+    sys.stderr.write("".join(f"| {line}\n" for line in lines))
+    sys.stderr.write("--- END MODEL ANSWER ---\n")
+    sys.stderr.flush()
+
+
+def _show_failure_reason(reason: TaskFailureReason) -> None:
+    """Tell the local operator why the task has no answer; the task itself is already recorded."""
+
+    try:
+        sys.stderr.write(f"\nphoenix: task did not complete: {reason.value}\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # A lost terminal must not hide the recorded status.
+
+
+def _show_changed_files(
+    resolver: _StandalonePatchApprovalResolver | None, *, run_state: str | None, resumed: bool
+) -> None:
+    """Tell the operator which files Phoenix changed, whatever the model says about it.
+
+    ``run_state`` is None when the task stopped without a recorded result.
+    """
+
+    applied = () if resolver is None else resolver.applied_paths
+    unconfirmed = None if resolver is None else resolver.unconfirmed_path
+    # A recorded result other than this one proves that an unreported patch had no effect.
+    if run_state not in {None, DurableRunStatus.INDETERMINATE_TOOL.value}:
+        unconfirmed = None
+    if run_state is None and not applied and unconfirmed is None:
+        return
+    label = "files changed since the task was resumed" if resumed else "files changed"
+    lines = []
+    if applied or unconfirmed is None:
+        lines.append(f"phoenix: {label}: {', '.join(applied) or 'none'}\n")
+    if unconfirmed is not None:
+        lines.append(f"phoenix: change not confirmed, check this file: {unconfirmed}\n")
+    try:
+        sys.stderr.write("\n" + "".join(lines))
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # A lost terminal must not hide the recorded status.
+
+
 class _StandalonePatchApprovalResolver:
     """Operator-driven two-phase approval for the standalone RFC-0039 patch path."""
 
@@ -171,6 +278,20 @@ class _StandalonePatchApprovalResolver:
             raise TypeError("approval_service must be InMemoryToolApprovalService")
         self._approval_service = approval_service
         self._approver: SecurityContext | None = None
+        self._applied_paths: list[str] = []
+        self._unconfirmed_path: str | None = None
+
+    @property
+    def applied_paths(self) -> tuple[str, ...]:
+        """Return each file changed by an applied and recorded patch, in order."""
+
+        return tuple(dict.fromkeys(self._applied_paths))
+
+    @property
+    def unconfirmed_path(self) -> str | None:
+        """Return the file of an approved patch that was not reported as applied."""
+
+        return self._unconfirmed_path
 
     @property
     def approval_service(self) -> InMemoryToolApprovalService:
@@ -193,10 +314,13 @@ class _StandalonePatchApprovalResolver:
         context = self._bound_context(challenge)
         if challenge.tool_id != CHECKOUT_PATCH_TOOL_ID:
             raise AgentApprovalRejectedError()
-        if not _read_operator_confirmation(
-            "\nPhoenix workspace.patch preparation gate. "
+        # A task stopped from here on can be continued with `phoenix task resume <run_id>`.
+        sys.stderr.write(f"\nrun_id={challenge.run_id}\n")
+        if not await _await_operator_confirmation(
+            "Phoenix workspace.patch preparation gate. "
             "Type PREPARE to build the trusted bounded diff: ",
             "PREPARE",
+            window=challenge.expires_at - challenge.requested_at,
         ):
             raise AgentApprovalRejectedError()
         return await self._approval_service.approve(challenge.approval_id, context)
@@ -241,12 +365,37 @@ class _StandalonePatchApprovalResolver:
         sys.stderr.write("--- END TRUSTED BOUNDED DIFF ---\n")
         sys.stderr.flush()
 
-        if not _read_operator_confirmation(
+        if not await _await_operator_confirmation(
             "Type APPLY to approve exactly this prepared patch: ",
             "APPLY",
+            window=challenge.expires_at - challenge.requested_at,
         ):
             raise AgentApprovalRejectedError()
-        return await self._approval_service.approve(challenge.approval_id, context)
+        evidence = await self._approval_service.approve(challenge.approval_id, context)
+        self._unconfirmed_path = logical_path
+        return evidence
+
+    def report_applied_patch(
+        self,
+        *,
+        logical_path: str,
+        before_content_digest: str,
+        after_content_digest: str,
+    ) -> None:
+        """Show the operator the digests of the patch that was just applied and recorded."""
+
+        self._applied_paths.append(logical_path)
+        self._unconfirmed_path = None
+        try:
+            sys.stderr.write(
+                "\nPhoenix applied the approved patch\n"
+                f"logical_path={logical_path}\n"
+                f"before_content_digest={before_content_digest}\n"
+                f"after_content_digest={after_content_digest}\n"
+            )
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass  # The patch is already applied and recorded; a lost terminal cannot undo it.
 
     def _bound_context(self, challenge: ToolApprovalChallenge) -> SecurityContext:
         if not isinstance(challenge, ToolApprovalChallenge):
@@ -276,6 +425,7 @@ class StandaloneTaskRuntimeBridge:
     """Synchronous CLI bridge over one-shot authenticated in-process runtimes."""
 
     requires_resume_context_resupply = True
+    accepts_resume_task_text = True
 
     def run(
         self,
@@ -284,6 +434,7 @@ class StandaloneTaskRuntimeBridge:
         profile: OperatorProfileConfiguration,
         workspace: OperatorWorkspaceConfiguration,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskRunSummary:
         return _run_async(
             self._run(
@@ -291,6 +442,7 @@ class StandaloneTaskRuntimeBridge:
                 profile=profile,
                 workspace=workspace,
                 task_text=task_text,
+                require_read=require_read,
             )
         )
 
@@ -306,15 +458,43 @@ class StandaloneTaskRuntimeBridge:
         configuration: OperatorConfiguration,
         run_id: str,
         context_resupply: TaskResumeContextResupply | None = None,
+        task_text: str | None = None,
     ) -> TaskRunSummary:
-        if context_resupply is None:
+        if context_resupply is None and task_text is None:
             raise ValueError("resume context resupply is required")
+        if context_resupply is not None and task_text is not None:
+            raise ValueError("resume takes the task text or one context resupply, not both")
         return _run_async(
             self._resume(
                 configuration=configuration,
                 run_id=run_id,
                 context_resupply=context_resupply,
+                task_text=task_text,
             )
+        )
+
+    def recover(
+        self, *, configuration: OperatorConfiguration, run_id: str, expected_version: int
+    ) -> TaskRunSummary:
+        return _run_async(
+            self._recover(
+                configuration=configuration, run_id=run_id, expected_version=expected_version
+            )
+        )
+
+    async def _recover(
+        self, *, configuration: OperatorConfiguration, run_id: str, expected_version: int
+    ) -> TaskRunSummary:
+        profile = await _profile_for_existing_run(configuration, run_id)
+        return cast(
+            "TaskRunSummary",
+            await self._invoke(
+                configuration=configuration,
+                profile=profile,
+                action="recover",
+                run_id=run_id,
+                expected_version=expected_version,
+            ),
         )
 
     async def _run(
@@ -324,7 +504,12 @@ class StandaloneTaskRuntimeBridge:
         profile: OperatorProfileConfiguration,
         workspace: OperatorWorkspaceConfiguration,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskRunSummary:
+        if require_read is not None:
+            # Do not run an unfulfilled completion obligation.
+            # The trusted task/checkout/root/terminal handoff is not wired yet.
+            raise TaskRuntimeBridgeValidationError()
         if profile.workspace_name != workspace.workspace_name:
             raise ValueError("operator profile workspace mismatch")
         return cast(
@@ -368,7 +553,8 @@ class StandaloneTaskRuntimeBridge:
         *,
         configuration: OperatorConfiguration,
         run_id: str,
-        context_resupply: TaskResumeContextResupply,
+        context_resupply: TaskResumeContextResupply | None,
+        task_text: str | None,
     ) -> TaskRunSummary:
         profile = await _profile_for_existing_run(configuration, run_id)
         return cast(
@@ -379,6 +565,7 @@ class StandaloneTaskRuntimeBridge:
                 action="resume",
                 run_id=run_id,
                 context_resupply=context_resupply,
+                task_text=task_text,
             ),
         )
 
@@ -391,14 +578,24 @@ class StandaloneTaskRuntimeBridge:
         run_id: str | None = None,
         task_text: str | None = None,
         context_resupply: TaskResumeContextResupply | None = None,
+        expected_version: int | None = None,
     ) -> TaskRunSummary | TaskStatusSummary:
         credential = _read_operator_credential()
         surface = await _compose_runtime(configuration, profile)
         runtime = surface.runtime
-        await runtime.start()
+        try:
+            await runtime.start()
+        except BaseException:
+            # Mirror PhoenixRuntime.__aenter__: reclaim partial initialization.
+            try:
+                await runtime.stop()
+            except BaseException:
+                pass
+            raise
         access: ControlPlaneDurableSessionAccessService | None = None
         session_token: str | None = None
         approval_resolver = surface.approval_resolver
+        outcome: TaskRunSummary | None = None
         try:
             registry = cast(
                 ControlPlaneOperatorRegistry, runtime.service("control_plane.operator-registry")
@@ -437,11 +634,13 @@ class StandaloneTaskRuntimeBridge:
                 policy=surface.policy,
                 lease_owner_id=_OWNER_ID,
                 authority_freshness=freshness,
+                final_output_sink=_show_model_answer,
+                failure_reason_sink=_show_failure_reason,
             )
             if action == "run":
                 if task_text is None:
                     raise ValueError("task text is required")
-                return _task_run_summary(
+                outcome = _task_run_summary(
                     await administration.run(
                         authentication,
                         profile_name=profile.profile_name,
@@ -449,25 +648,66 @@ class StandaloneTaskRuntimeBridge:
                         task_text=task_text,
                     )
                 )
+                return outcome
             if run_id is None:
                 raise ValueError("run id is required")
             if action == "status":
                 return await administration.status(authentication, run_id=run_id)
             if action == "cancel":
                 return _task_run_summary(await administration.cancel(authentication, run_id=run_id))
+            if action == "recover":
+                from datetime import UTC, datetime
+
+                if expected_version is None:
+                    raise TaskRuntimeBridgeValidationError()
+                checkpoint = await mark_interrupted_model(
+                    owner=owner,
+                    authority=TaskExecutionAuthority(
+                        policy=surface.policy,
+                        context=control_plane_authority_security_context(authentication),
+                    ),
+                    freshness=freshness,
+                    run_id=AgentRunId(UUID(run_id)),
+                    expected_version=expected_version,
+                    lease_owner_id=_OWNER_ID,
+                    clock=lambda: datetime.now(UTC),
+                )
+                return _task_run_summary(
+                    project_authorized_durable_task_status(
+                        configuration=configuration,
+                        operator_profile=profile,
+                        execution_profile=owner.profile,
+                        checkpoint=checkpoint,
+                        now=datetime.now(UTC),
+                    )
+                )
             if action == "resume":
+                if task_text is not None:
+                    outcome = _task_run_summary(
+                        await administration.resume_from_task_text(
+                            authentication, run_id=run_id, task_text=task_text
+                        )
+                    )
+                    return outcome
                 if context_resupply is None:
                     raise ValueError("resume context resupply is required")
-                return _task_run_summary(
+                outcome = _task_run_summary(
                     await administration.resume(
                         authentication,
                         run_id=run_id,
                         context_resupply=context_resupply,
                     )
                 )
+                return outcome
             raise RuntimeError("unknown task action")
         finally:
             credential = ""
+            if action in {"run", "resume"}:
+                _show_changed_files(
+                    approval_resolver,
+                    run_state=None if outcome is None else outcome.status,
+                    resumed=action == "resume",
+                )
             if approval_resolver is not None:
                 approval_resolver.unbind()
             if access is not None and session_token is not None:
@@ -628,6 +868,43 @@ def _standalone_task_model_binding(
     )
 
 
+def _native_task_transport_limits() -> OllamaTransportLimits:
+    """Let one local model turn use the whole reviewed agent turn, and no more."""
+    seconds = AgentLimits().model_turn_timeout.total_seconds()
+    return OllamaTransportLimits(read_timeout_seconds=seconds, total_timeout_seconds=seconds)
+
+
+def _native_task_inference(
+    inference: InferenceServiceConfiguration,
+) -> InferenceServiceConfiguration:
+    limits = inference.execution_limits
+    return replace(
+        inference,
+        execution_limits=replace(
+            limits,
+            total_timeout=max(limits.total_timeout, AgentLimits().model_turn_timeout),
+        ),
+    )
+
+
+def _native_task_model_binding(
+    operator_model: OperatorModelConfiguration,
+) -> OllamaNativeToolBinding:
+    return OllamaNativeToolBinding(
+        operator_model.descriptor,
+        expected_digest=operator_model.binding.expected_digest,
+    )
+
+
+def _running_installation_roots() -> tuple[Path, ...]:
+    """The code and environment enforcing this task are never one of its targets."""
+
+    package = Path(__file__).resolve().parents[1]
+    if sys.prefix == sys.base_prefix:
+        return (package,)
+    return (package, Path(sys.prefix))
+
+
 async def _compose_runtime(
     configuration: OperatorConfiguration,
     operator_profile: OperatorProfileConfiguration,
@@ -637,6 +914,12 @@ async def _compose_runtime(
         raise ValueError("task runtime requires inference configuration")
     operator_model = configuration.model(operator_profile.model_name)
     task_model_binding = _standalone_task_model_binding(operator_model)
+    inference_configuration = configuration.inference
+    transport_limits: OllamaTransportLimits | None = None
+    if operator_profile.native_tool_calling:
+        task_model_binding = _native_task_model_binding(operator_model)
+        inference_configuration = _native_task_inference(configuration.inference)
+        transport_limits = _native_task_transport_limits()
     workspace = configuration.workspace(operator_profile.workspace_name)
 
     identity = await _checkout_identity(
@@ -651,6 +934,7 @@ async def _compose_runtime(
         read_prefixes=workspace.read_prefixes,
         patch_prefixes=workspace.patch_prefixes,
         protected_paths=(configuration.source, runtime_configuration.durable_state_path),
+        protected_roots=_running_installation_roots(),
     )
 
     policy = PolicyEngine()
@@ -682,6 +966,9 @@ async def _compose_runtime(
         provider_id=operator_model.descriptor.provider_id,
         model_id=operator_model.descriptor.model_id,
         tools=tuple(AgentToolConfiguration(item) for item in composition.descriptors),
+        metadata={CONTEXT_TRANSFORM_METADATA_KEY: CONTEXT_TRANSFORM_VERSION}
+        if operator_profile.read_context_utf8
+        else {},
     )
 
     compatibility_registry = ToolRegistry()
@@ -698,6 +985,7 @@ async def _compose_runtime(
         registry=compatibility_registry,
         provider_configuration=provider_configuration,
         binding=task_model_binding,
+        transport_limits=transport_limits,
     )
     compatibility_validator = StaticDurableCompatibilityValidator((compatibility_policy,))
 
@@ -717,7 +1005,7 @@ async def _compose_runtime(
         events=events,
     )
     operator_registry = StateControlPlaneOperatorRegistry(state_store)
-    providers = _ollama_providers(configuration, task_model_binding)
+    providers = _ollama_providers(configuration, task_model_binding, transport_limits)
     approval_service: InMemoryToolApprovalService | None = None
     approval_resolver: _StandalonePatchApprovalResolver | None = None
     if operator_profile.allow_workspace_patch:
@@ -732,7 +1020,7 @@ async def _compose_runtime(
         policy=policy,
         state=state_store,
         inference_enabled=True,
-        inference_configuration=configuration.inference,
+        inference_configuration=inference_configuration,
         inference_providers=providers,
         agent_enabled=True,
         agent_configuration=service_configuration,
@@ -851,6 +1139,7 @@ def _provider_configuration(
 def _ollama_providers(
     configuration: OperatorConfiguration,
     task_model_binding: OllamaModelBinding,
+    transport_limits: OllamaTransportLimits | None = None,
 ) -> tuple[OllamaModelProvider, ...]:
     if configuration.inference is None:
         raise ValueError("inference configuration is absent")
@@ -873,7 +1162,13 @@ def _ollama_providers(
             if model.descriptor.provider_id == provider_configuration.provider_id
         )
         if bindings:
-            providers.append(OllamaModelProvider(provider_configuration, bindings))
+            providers.append(
+                OllamaModelProvider(
+                    provider_configuration,
+                    bindings,
+                    transport_limits=transport_limits,
+                )
+            )
     if not providers:
         raise ValueError("no Ollama provider is configured")
     return tuple(providers)

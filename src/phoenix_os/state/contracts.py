@@ -140,6 +140,7 @@ class TransactionState(StrEnum):
     OPEN = "open"
     COMMITTED = "committed"
     ROLLED_BACK = "rolled_back"
+    INDETERMINATE = "indeterminate"
 
 
 @dataclass(frozen=True, slots=True)

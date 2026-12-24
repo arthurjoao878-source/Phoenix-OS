@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol, runtime_checkable
 
+from phoenix_os._core_operation_drain import CoreOperationDrain
 from phoenix_os.agent.errors import AgentServiceUnavailableError
-from phoenix_os.agent.workspace_contracts import WorkspaceNamespace
+from phoenix_os.agent.workspace_contracts import WorkspaceNamespace, _workspace_quarantined
 from phoenix_os.agent.workspace_observer import (
     AgentWorkspaceObserver,
     AgentWorkspaceOperation,
@@ -19,6 +20,7 @@ from phoenix_os.agent.workspace_observer import (
     workspace_observation_failure,
 )
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 MIN_WORKSPACE_CLEANUP_RUNTIME_INTERVAL = timedelta(milliseconds=10)
 MAX_WORKSPACE_CLEANUP_RUNTIME_INTERVAL = timedelta(hours=24)
@@ -116,7 +118,15 @@ class AgentWorkspaceCleanupRuntime:
         self._scheduler: asyncio.Task[None] | None = None
         self._worker: asyncio.Task[None] | None = None
         self._started = False
+        self._startup_failed = False
         self._closed = False
+        self._closing = False
+        self._close_lock = asyncio.Lock()
+        self._cleanup_lineage = CoreOperationDrain()
+
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._closed
 
     @property
     def closed(self) -> bool:
@@ -124,7 +134,7 @@ class AgentWorkspaceCleanupRuntime:
 
     @property
     def running(self) -> bool:
-        return self._started and not self._closed
+        return self._started and not self._closed and not _workspace_quarantined(self._owner)
 
     @property
     def queued_cycles(self) -> int:
@@ -133,28 +143,33 @@ class AgentWorkspaceCleanupRuntime:
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
-        if self._closed:
+        if self._closed or self._closing or self._startup_failed:
             raise AgentServiceUnavailableError()
         self._require_owner_running()
         if self._started:
             return
 
-        scheduler = asyncio.create_task(
-            self._schedule_loop(),
-            name="phoenix-agent-workspace-cleanup-scheduler",
-        )
+        scheduler_coro = self._schedule_loop()
         try:
-            worker = asyncio.create_task(
-                self._worker_loop(),
+            self._scheduler = asyncio.create_task(
+                scheduler_coro,
+                name="phoenix-agent-workspace-cleanup-scheduler",
+            )
+        except BaseException:
+            scheduler_coro.close()
+            self._startup_failed = True
+            raise
+        worker_coro = self._worker_loop()
+        try:
+            self._worker = asyncio.create_task(
+                worker_coro,
                 name="phoenix-agent-workspace-cleanup-worker",
             )
         except BaseException:
-            scheduler.cancel()
-            scheduler.add_done_callback(_consume_cleanup_runtime_task_result)
+            worker_coro.close()
+            self._startup_failed = True
+            # Keep the scheduler owned; close must confirm its termination.
             raise
-
-        self._scheduler = scheduler
-        self._worker = worker
         self._started = True
 
     async def stop(self, context: RuntimeContext) -> None:
@@ -163,50 +178,49 @@ class AgentWorkspaceCleanupRuntime:
         await self.close()
 
     async def close(self) -> None:
-        if self._closed:
-            return
+        caller = asyncio.current_task()
+        if self._cleanup_lineage.has_active_lineage() or caller in (self._worker, self._scheduler):
+            raise ShutdownUnconfirmedError("cannot close cleanup runtime from owned work")
+        async with self._close_lock:
+            if self._closed:
+                return
+            tasks = tuple(task for task in (self._scheduler, self._worker) if task is not None)
+            if not self._closing:
+                self._closing = True
+                self._started = False
+                self._discard_pending_cycles()
+                # A retry must not send a second cancellation to work that is
+                # already settling its first cancellation.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+            if tasks:
+                done, pending = await asyncio.wait(
+                    set(tasks),
+                    timeout=self._configuration.shutdown_timeout.total_seconds(),
+                )
+                for task in done:
+                    _consume_cleanup_runtime_task_result(task)
+                if pending:
+                    raise ShutdownUnconfirmedError("workspace cleanup work still active")
+            self._scheduler = None
+            self._worker = None
+            self._closed = True
 
-        self._closed = True
-        self._started = False
-
+    def _discard_pending_cycles(self) -> None:
         while True:
             try:
                 self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                break
-            else:
-                self._queue.task_done()
-
-        tasks = tuple(task for task in (self._scheduler, self._worker) if task is not None)
-        self._scheduler = None
-        self._worker = None
-
-        for task in tasks:
-            task.cancel()
-
-        if not tasks:
-            return
-
-        try:
-            done, pending = await asyncio.wait(
-                set(tasks),
-                timeout=self._configuration.shutdown_timeout.total_seconds(),
-            )
-        except asyncio.CancelledError:
-            for task in tasks:
-                task.add_done_callback(_consume_cleanup_runtime_task_result)
-            raise
-
-        for task in done:
-            _consume_cleanup_runtime_task_result(task)
-        for task in pending:
-            task.add_done_callback(_consume_cleanup_runtime_task_result)
+                return
+            self._queue.task_done()
 
     async def _schedule_loop(self) -> None:
         delay = self._configuration.interval.total_seconds()
-        while not self._closed:
+        while not self._closing and not self._startup_failed:
             await asyncio.sleep(delay)
-            if self._closed:
+            if self._closing or _workspace_quarantined(self._owner):
+                self._discard_pending_cycles()
                 return
             try:
                 self._queue.put_nowait(None)
@@ -215,14 +229,21 @@ class AgentWorkspaceCleanupRuntime:
                 pass
 
     async def _worker_loop(self) -> None:
-        while not self._closed:
+        while not self._closing and not self._startup_failed:
+            if _workspace_quarantined(self._owner):
+                self._discard_pending_cycles()
+                return
             await self._queue.get()
             try:
-                if self._closed:
+                if _workspace_quarantined(self._owner):
+                    self._discard_pending_cycles()
+                    return
+                if self._closing:
                     continue
                 started = time.perf_counter()
                 try:
-                    cleaned = await self._owner.cleanup_once()
+                    with self._cleanup_lineage.lineage_scope():
+                        cleaned = await self._owner.cleanup_once()
                 except asyncio.CancelledError as exception:
                     self._observe_cleanup_failure(exception, started=started)
                     raise
@@ -281,5 +302,5 @@ class AgentWorkspaceCleanupRuntime:
             raise AgentServiceUnavailableError() from None
         if not isinstance(closed, bool) or not isinstance(running, bool):
             raise AgentServiceUnavailableError()
-        if closed or not running:
+        if closed or not running or _workspace_quarantined(self._owner):
             raise AgentServiceUnavailableError()

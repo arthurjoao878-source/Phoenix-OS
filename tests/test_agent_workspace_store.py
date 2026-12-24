@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -127,17 +128,19 @@ class _BlockingBacking(_InspectableBacking):
         self.written = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def write(
+    async def create(
         self,
         key: WorkspaceBackingKey,
         content: bytes,
         *,
         expected_digest: ArtifactDigest,
+        on_created: Any,
     ) -> None:
-        await super().write(
+        await super().create(
             key,
             content,
             expected_digest=expected_digest,
+            on_created=on_created,
         )
         self.written.set()
         await self.release.wait()

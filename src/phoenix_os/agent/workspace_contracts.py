@@ -1231,6 +1231,22 @@ class ArtifactTransferReceipt:
 
 
 @runtime_checkable
+class _WorkspaceQuarantineStatus(Protocol):
+    @property
+    def quarantined(self) -> bool: ...
+
+
+def _workspace_quarantined(component: object) -> bool:
+    """Optional local status capability; legacy provider contracts stay unchanged."""
+    try:
+        if isinstance(component, _WorkspaceQuarantineStatus):
+            return component.quarantined is not False
+    except Exception:
+        return True
+    return False
+
+
+@runtime_checkable
 class WorkspaceStore(Protocol):
     """Authoritative provider-neutral boundary for workspace metadata and bytes."""
 

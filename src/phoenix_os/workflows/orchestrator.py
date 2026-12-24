@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid5
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.events import EventBus
 from phoenix_os.jobs import (
     JobAlreadyExistsError,
@@ -55,6 +56,7 @@ class WorkflowOrchestrator:
         self._source = normalized_source
         self._closed = False
         self._lock = asyncio.Lock()
+        self._operations = ServiceOperationDrain(WorkflowOrchestratorClosedError)
 
     @property
     def closed(self) -> bool:
@@ -69,24 +71,27 @@ class WorkflowOrchestrator:
     ) -> WorkflowRecord:
         """Persist a workflow instance and schedule its root fan-out deterministically."""
 
-        self._ensure_open()
-        started_at = _now(now)
-        record = self._planner.instantiate(
-            definition,
-            workflow_id=workflow_id,
-            now=started_at,
-        )
-        await self._repository.add(record)
-        await self._emit("workflow.started", record)
-        return await self.advance(record.id, now=started_at)
+        with self._operations.operation():
+            self._ensure_open()
+            started_at = _now(now)
+            record = self._planner.instantiate(
+                definition,
+                workflow_id=workflow_id,
+                now=started_at,
+            )
+            await self._repository.add(record)
+            await self._emit("workflow.started", record)
+            return await self.advance(record.id, now=started_at)
 
     async def get(self, workflow_id: WorkflowId) -> WorkflowRecord | None:
-        self._ensure_open()
-        return await self._repository.get(workflow_id)
+        with self._operations.operation():
+            self._ensure_open()
+            return await self._repository.get(workflow_id)
 
     async def list_all(self) -> tuple[WorkflowRecord, ...]:
-        self._ensure_open()
-        return await self._repository.list_all()
+        with self._operations.operation():
+            self._ensure_open()
+            return await self._repository.list_all()
 
     async def advance(
         self,
@@ -96,79 +101,83 @@ class WorkflowOrchestrator:
     ) -> WorkflowRecord:
         """Reconcile durable jobs and release every newly satisfied dependency level."""
 
-        self._ensure_open()
-        advanced_at = _now(now)
-        async with self._lock:
+        with self._operations.operation():
             self._ensure_open()
-            current = await self._require(workflow_id)
-            if current.status.terminal:
-                return current
+            advanced_at = _now(now)
+            async with self._lock:
+                self._ensure_open()
+                current = await self._require(workflow_id)
+                if current.status.terminal:
+                    return current
 
-            steps = dict(current.steps)
-            changed = current.status is WorkflowStatus.PENDING
-            if changed:
-                status = WorkflowStatus.RUNNING
-            else:
-                status = current.status
+                steps = dict(current.steps)
+                changed = current.status is WorkflowStatus.PENDING
+                if changed:
+                    status = WorkflowStatus.RUNNING
+                else:
+                    status = current.status
 
-            reconciled, reconciled_changed = await self._reconcile_running(steps, advanced_at)
-            steps = reconciled
-            changed = changed or reconciled_changed
-
-            terminal = await self._terminal_transition(current, steps, advanced_at)
-            if terminal is not None:
-                return await self._save(current, terminal)
-
-            while True:
-                released = self._release_dependencies(current, steps)
-                if released:
-                    changed = True
-
-                scheduled, schedule_changed = await self._schedule_ready(
-                    current,
-                    steps,
-                    advanced_at,
-                )
-                steps = scheduled
-                changed = changed or schedule_changed
+                reconciled, reconciled_changed = await self._reconcile_running(steps, advanced_at)
+                steps = reconciled
+                changed = changed or reconciled_changed
 
                 terminal = await self._terminal_transition(current, steps, advanced_at)
                 if terminal is not None:
                     return await self._save(current, terminal)
 
-                # A recovered deterministic job may already be terminal. Loop once more so its
-                # dependants are released without requiring a second recovery tick.
-                if not released and not self._has_ready(steps):
-                    break
-                if not schedule_changed:
-                    break
-                if not any(item.status is WorkflowStepStatus.SUCCEEDED for item in steps.values()):
-                    break
+                while True:
+                    released = self._release_dependencies(current, steps)
+                    if released:
+                        changed = True
 
-            if not changed:
-                return current
-            updated = replace(
-                current,
-                status=status,
-                steps=steps,
-                revision=current.revision + 1,
-                updated_at=advanced_at,
-            )
-            return await self._save(current, updated)
+                    scheduled, schedule_changed = await self._schedule_ready(
+                        current,
+                        steps,
+                        advanced_at,
+                    )
+                    steps = scheduled
+                    changed = changed or schedule_changed
+
+                    terminal = await self._terminal_transition(current, steps, advanced_at)
+                    if terminal is not None:
+                        return await self._save(current, terminal)
+
+                    # A recovered deterministic job may already be terminal. Loop once more so its
+                    # dependants are released without requiring a second recovery tick.
+                    if not released and not self._has_ready(steps):
+                        break
+                    if not schedule_changed:
+                        break
+                    if not any(
+                        item.status is WorkflowStepStatus.SUCCEEDED for item in steps.values()
+                    ):
+                        break
+
+                if not changed:
+                    return current
+                updated = replace(
+                    current,
+                    status=status,
+                    steps=steps,
+                    revision=current.revision + 1,
+                    updated_at=advanced_at,
+                )
+                return await self._save(current, updated)
 
     async def recover(self, *, now: datetime | None = None) -> tuple[WorkflowRecord, ...]:
         """Advance every non-terminal persisted workflow after process restart."""
 
-        self._ensure_open()
-        recovered_at = _now(now)
-        records = await self._repository.list_all()
-        recovered: list[WorkflowRecord] = []
-        for record in records:
-            if record.status.terminal:
-                recovered.append(record)
-            else:
-                recovered.append(await self.advance(record.id, now=recovered_at))
-        return tuple(recovered)
+        with self._operations.operation():
+            self._ensure_open()
+            recovered_at = _now(now)
+            records = await self._repository.list_all()
+            recovered: list[WorkflowRecord] = []
+            for record in records:
+                if record.status.terminal:
+                    recovered.append(record)
+                else:
+                    recovered.append(await self.advance(record.id, now=recovered_at))
+            return tuple(recovered)
 
     async def cancel(
         self,
@@ -178,30 +187,32 @@ class WorkflowOrchestrator:
     ) -> WorkflowRecord:
         """Cancel every outstanding step job and terminate the workflow."""
 
-        self._ensure_open()
-        cancelled_at = _now(now)
-        async with self._lock:
+        with self._operations.operation():
             self._ensure_open()
-            current = await self._require(workflow_id)
-            if current.status.terminal:
-                return current
-            steps = dict(current.steps)
-            await self._cancel_jobs(steps, cancelled_at)
-            cancelled_steps = self._cancel_open_steps(steps, cancelled_at)
-            cancelled = replace(
-                current,
-                status=WorkflowStatus.CANCELLED,
-                steps=cancelled_steps,
-                revision=current.revision + 1,
-                updated_at=cancelled_at,
-                finished_at=cancelled_at,
-                error=None,
-            )
-            return await self._save(current, cancelled)
+            cancelled_at = _now(now)
+            async with self._lock:
+                self._ensure_open()
+                current = await self._require(workflow_id)
+                if current.status.terminal:
+                    return current
+                steps = dict(current.steps)
+                await self._cancel_jobs(steps, cancelled_at)
+                cancelled_steps = self._cancel_open_steps(steps, cancelled_at)
+                cancelled = replace(
+                    current,
+                    status=WorkflowStatus.CANCELLED,
+                    steps=cancelled_steps,
+                    revision=current.revision + 1,
+                    updated_at=cancelled_at,
+                    finished_at=cancelled_at,
+                    error=None,
+                )
+                return await self._save(current, cancelled)
 
     async def close(self) -> None:
         """Close only this coordinator; repositories and schedulers remain externally owned."""
 
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 

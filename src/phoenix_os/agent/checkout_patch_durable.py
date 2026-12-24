@@ -5,22 +5,32 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+from phoenix_os.agent.checkout_patch_agent_tool import checkout_patch_tool_descriptor
 from phoenix_os.agent.checkout_patch_commit import CheckoutPatchCommitTicket
 from phoenix_os.agent.checkout_patch_physical import (
     CheckoutPatchCommitIndeterminateError,
     CheckoutPatchPhysicalCommitResult,
+    CheckoutPatchTempCleanupError,
     commit_checkout_patch_physical,
 )
 from phoenix_os.agent.checkout_patch_preparation import CheckoutPatchPreparation
 from phoenix_os.agent.checkout_workspace import (
     CheckoutReadResult,
     RegisteredDevelopmentCheckoutAdapter,
+    checkout_patch_temp_name,
 )
-from phoenix_os.agent.contracts import AgentRunId, AgentStepId, ToolCallId
+from phoenix_os.agent.contracts import (
+    AgentRunId,
+    AgentStepId,
+    ToolCallId,
+    ToolInvocationResult,
+)
 from phoenix_os.agent.durable_attempts import DurableExecutionAttemptRecorder
 from phoenix_os.agent.durable_contracts import (
     CheckpointEnvelope,
     CheckpointNextOperation,
+    ExecutionAttempt,
+    ExecutionAttemptKind,
     ExecutionAttemptStatus,
     IndeterminateReason,
 )
@@ -34,6 +44,7 @@ from phoenix_os.agent.durable_tool import (
     DurableToolSubmissionGate,
     prepare_durable_tool_submission,
 )
+from phoenix_os.agent.durable_tool_execution import _tool_attempt_budget
 from phoenix_os.agent.errors import (
     AgentCancelledError,
     AgentStateConflictError,
@@ -46,6 +57,8 @@ from phoenix_os.agent.tools import (
     ToolFinalAdmissionValidator,
 )
 
+CHECKOUT_PATCH_CLEANUP_FAILED = "workspace_patch_cleanup_failed"
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -56,6 +69,25 @@ def _require_timezone_aware(value: datetime, *, label: str) -> None:
         raise TypeError(f"{label} must be a datetime")
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{label} must be timezone-aware")
+
+
+def checkout_patch_leftover_name(attempt: ExecutionAttempt | None) -> str | None:
+    """Name the temporary file one recorded patch attempt may have left, if any.
+
+    This is derived only from durable evidence. It never inspects or removes a file.
+    """
+    if (
+        attempt is None
+        or attempt.kind is not ExecutionAttemptKind.TOOL_INVOCATION
+        or attempt.tool_effect is not checkout_patch_tool_descriptor().effect
+    ):
+        return None
+    if (
+        attempt.status in {ExecutionAttemptStatus.STARTED, ExecutionAttemptStatus.INDETERMINATE}
+        or attempt.error_code == CHECKOUT_PATCH_CLEANUP_FAILED
+    ):
+        return checkout_patch_temp_name(attempt.attempt_id.value)
+    return None
 
 
 def _require_started_patch_attempt(
@@ -104,6 +136,8 @@ async def commit_checkout_patch_durable(
     mutation_bytes: int = 0,
     cancellation: AgentCancellationToken | None = None,
     lease_keepalive: DurableLeaseCallKeepalive | None = None,
+    result_factory: Callable[[CheckoutPatchPhysicalCommitResult], ToolInvocationResult]
+    | None = None,
     clock: Callable[[], datetime] = _utc_now,
 ) -> tuple[CheckoutPatchPhysicalCommitResult, CheckpointEnvelope]:
     """Persist PREPARED/STARTED around one non-retriable physical patch effect."""
@@ -128,6 +162,8 @@ async def commit_checkout_patch_durable(
         raise TypeError("lease_keepalive must be DurableLeaseCallKeepalive or None")
     if lease_keepalive is not None and cancellation is None:
         raise ValueError("lease_keepalive requires cancellation")
+    if result_factory is not None and not callable(result_factory):
+        raise TypeError("result_factory must be callable or None")
     if not callable(clock):
         raise TypeError("clock must be callable")
     if (
@@ -195,6 +231,8 @@ async def commit_checkout_patch_durable(
                 step_id=step_id,
                 call_id=call_id,
                 pre_effect_validator=validate_immediately_before_effect,
+                # STARTED is already durable, so a leftover file names its recorded attempt.
+                attempt_token=gate.attempt_id.value,
             )
         except CheckoutPatchCommitIndeterminateError as exception:
             keepalive_failure = await _stop_keepalive(lease_keepalive)
@@ -207,6 +245,11 @@ async def commit_checkout_patch_durable(
                 lease=binding.lease,
                 reason=IndeterminateReason.TOOL_STATUS_UNKNOWN,
                 now=now,
+                budget=(
+                    None
+                    if result_factory is None
+                    else _tool_attempt_budget(binding.checkpoint.metadata.budget)
+                ),
             )
             if keepalive_failure is not None:
                 raise keepalive_failure from exception
@@ -253,7 +296,11 @@ async def commit_checkout_patch_durable(
                 lease=binding.lease,
                 status=ExecutionAttemptStatus.FAILED,
                 now=now,
-                error_code="workspace_patch_pre_effect_failed",
+                error_code=(
+                    CHECKOUT_PATCH_CLEANUP_FAILED
+                    if isinstance(exception, CheckoutPatchTempCleanupError)
+                    else "workspace_patch_pre_effect_failed"
+                ),
             )
             if keepalive_failure is not None:
                 raise keepalive_failure from exception
@@ -270,6 +317,11 @@ async def commit_checkout_patch_durable(
                 lease=binding.lease,
                 reason=IndeterminateReason.TOOL_STATUS_UNKNOWN,
                 now=now,
+                budget=(
+                    None
+                    if result_factory is None
+                    else _tool_attempt_budget(binding.checkpoint.metadata.budget)
+                ),
             )
             raise keepalive_failure
 
@@ -283,6 +335,13 @@ async def commit_checkout_patch_durable(
             status=ExecutionAttemptStatus.SUCCEEDED,
             now=now,
             next_operation=CheckpointNextOperation.VALIDATE_RESULT,
+            budget=(
+                None
+                if result_factory is None
+                else _tool_attempt_budget(
+                    binding.checkpoint.metadata.budget, result_factory(physical_result)
+                )
+            ),
         )
         return physical_result, terminal
     finally:

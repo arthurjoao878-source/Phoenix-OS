@@ -11,6 +11,7 @@ from types import MappingProxyType
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -372,6 +373,7 @@ class WebhookManager:
         self._clock = resolved_clock
         self._subscription_id_factory = subscription_id_factory
         self._closed = False
+        self._operations = ServiceOperationDrain(WebhookManagerClosedError)
         self._reads = 0
         self._mutations = 0
         self._denied = 0
@@ -389,20 +391,22 @@ class WebhookManager:
         context: SecurityContext,
         request: WebhookPageRequest = DEFAULT_WEBHOOK_PAGE_REQUEST,
     ) -> WebhookSubscriptionViewPage:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_READ_PERMISSION)
-        page = await self._subscriptions.list(request)
-        await self._increment(reads=1)
-        return _subscription_page(page)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_READ_PERMISSION)
+            page = await self._subscriptions.list(request)
+            await self._increment(reads=1)
+            return _subscription_page(page)
 
     async def get_subscription(
         self,
         subscription_id: UUID,
         context: SecurityContext,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_READ_PERMISSION)
-        subscription = await self._required_subscription(subscription_id)
-        await self._increment(reads=1)
-        return WebhookSubscriptionView.from_subscription(subscription)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_READ_PERMISSION)
+            subscription = await self._required_subscription(subscription_id)
+            await self._increment(reads=1)
+            return WebhookSubscriptionView.from_subscription(subscription)
 
     async def create_subscription(
         self,
@@ -417,31 +421,32 @@ class WebhookManager:
         retry: WebhookRetryPolicy | None = None,
         resource_filters: WebhookResourceFilters | None = None,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_CREATE_PERMISSION)
-        now = self._now()
-        subscription_id = self._subscription_id_factory()
-        if not isinstance(subscription_id, UUID):
-            raise TypeError("webhook subscription id factory must return UUID")
-        subscription = WebhookSubscription(
-            id=subscription_id,
-            name=name,
-            display_name=display_name,
-            event_types=event_types,
-            endpoint=endpoint,
-            signing=signing,
-            egress_policy=egress_policy,
-            created_at=now,
-            updated_at=now,
-            created_by=context.principal,
-            retry=WebhookRetryPolicy() if retry is None else retry,
-            resource_filters={} if resource_filters is None else resource_filters,
-        )
-        if self._registry is not None:
-            await self._registry.validate_subscription(subscription)
-        await self._subscriptions.add(subscription)
-        await self._increment(mutations=1)
-        await self._signal_subscription("create", subscription, context)
-        return WebhookSubscriptionView.from_subscription(subscription)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_CREATE_PERMISSION)
+            now = self._now()
+            subscription_id = self._subscription_id_factory()
+            if not isinstance(subscription_id, UUID):
+                raise TypeError("webhook subscription id factory must return UUID")
+            subscription = WebhookSubscription(
+                id=subscription_id,
+                name=name,
+                display_name=display_name,
+                event_types=event_types,
+                endpoint=endpoint,
+                signing=signing,
+                egress_policy=egress_policy,
+                created_at=now,
+                updated_at=now,
+                created_by=context.principal,
+                retry=WebhookRetryPolicy() if retry is None else retry,
+                resource_filters={} if resource_filters is None else resource_filters,
+            )
+            if self._registry is not None:
+                await self._registry.validate_subscription(subscription)
+            await self._subscriptions.add(subscription)
+            await self._increment(mutations=1)
+            await self._signal_subscription("create", subscription, context)
+            return WebhookSubscriptionView.from_subscription(subscription)
 
     async def update_subscription(
         self,
@@ -457,49 +462,50 @@ class WebhookManager:
         retry: WebhookRetryPolicy | None = None,
         resource_filters: WebhookResourceFilters | None = None,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_UPDATE_PERMISSION)
-        current = await self._required_subscription(subscription_id)
-        _require_expected_revision(expected_revision)
-        changes: dict[str, object] = {}
-        for field_name, value in (
-            ("name", name),
-            ("display_name", display_name),
-            ("event_types", event_types),
-            ("endpoint", endpoint),
-            ("egress_policy", egress_policy),
-            ("retry", retry),
-            ("resource_filters", resource_filters),
-        ):
-            if value is not None:
-                changes[field_name] = value
-        if not changes:
-            raise ValueError("webhook subscription update requires at least one field")
-        if all(getattr(current, field_name) == value for field_name, value in changes.items()):
-            raise ValueError("webhook subscription update does not change any field")
-        updated = replace(
-            current,
-            name=current.name if name is None else name,
-            display_name=current.display_name if display_name is None else display_name,
-            event_types=current.event_types if event_types is None else event_types,
-            endpoint=current.endpoint if endpoint is None else endpoint,
-            egress_policy=(current.egress_policy if egress_policy is None else egress_policy),
-            retry=current.retry if retry is None else retry,
-            resource_filters=(
-                current.resource_filters if resource_filters is None else resource_filters
-            ),
-            updated_at=max(self._now(), current.updated_at),
-            revision=current.revision + 1,
-        )
-        if self._registry is not None:
-            await self._registry.validate_subscription(updated)
-        updated = await self._replace_subscription(
-            current,
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._increment(mutations=1)
-        await self._signal_subscription("update", updated, context)
-        return WebhookSubscriptionView.from_subscription(updated)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_UPDATE_PERMISSION)
+            current = await self._required_subscription(subscription_id)
+            _require_expected_revision(expected_revision)
+            changes: dict[str, object] = {}
+            for field_name, value in (
+                ("name", name),
+                ("display_name", display_name),
+                ("event_types", event_types),
+                ("endpoint", endpoint),
+                ("egress_policy", egress_policy),
+                ("retry", retry),
+                ("resource_filters", resource_filters),
+            ):
+                if value is not None:
+                    changes[field_name] = value
+            if not changes:
+                raise ValueError("webhook subscription update requires at least one field")
+            if all(getattr(current, field_name) == value for field_name, value in changes.items()):
+                raise ValueError("webhook subscription update does not change any field")
+            updated = replace(
+                current,
+                name=current.name if name is None else name,
+                display_name=current.display_name if display_name is None else display_name,
+                event_types=current.event_types if event_types is None else event_types,
+                endpoint=current.endpoint if endpoint is None else endpoint,
+                egress_policy=(current.egress_policy if egress_policy is None else egress_policy),
+                retry=current.retry if retry is None else retry,
+                resource_filters=(
+                    current.resource_filters if resource_filters is None else resource_filters
+                ),
+                updated_at=max(self._now(), current.updated_at),
+                revision=current.revision + 1,
+            )
+            if self._registry is not None:
+                await self._registry.validate_subscription(updated)
+            updated = await self._replace_subscription(
+                current,
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._increment(mutations=1)
+            await self._signal_subscription("update", updated, context)
+            return WebhookSubscriptionView.from_subscription(updated)
 
     async def disable_subscription(
         self,
@@ -508,30 +514,31 @@ class WebhookManager:
         *,
         expected_revision: int,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_DISABLE_PERMISSION)
-        current = await self._required_subscription(subscription_id)
-        _require_expected_revision(expected_revision)
-        if current.status is not WebhookSubscriptionStatus.ACTIVE:
-            raise WebhookSubscriptionConflictError(
-                "only active webhook subscriptions may be disabled"
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_DISABLE_PERMISSION)
+            current = await self._required_subscription(subscription_id)
+            _require_expected_revision(expected_revision)
+            if current.status is not WebhookSubscriptionStatus.ACTIVE:
+                raise WebhookSubscriptionConflictError(
+                    "only active webhook subscriptions may be disabled"
+                )
+            now = max(self._now(), current.updated_at)
+            updated = replace(
+                current,
+                status=WebhookSubscriptionStatus.DISABLED,
+                updated_at=now,
+                disabled_at=now,
+                revoked_at=None,
+                revision=current.revision + 1,
             )
-        now = max(self._now(), current.updated_at)
-        updated = replace(
-            current,
-            status=WebhookSubscriptionStatus.DISABLED,
-            updated_at=now,
-            disabled_at=now,
-            revoked_at=None,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_subscription(
-            current,
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._increment(mutations=1)
-        await self._signal_subscription("disable", updated, context)
-        return WebhookSubscriptionView.from_subscription(updated)
+            updated = await self._replace_subscription(
+                current,
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._increment(mutations=1)
+            await self._signal_subscription("disable", updated, context)
+            return WebhookSubscriptionView.from_subscription(updated)
 
     async def enable_subscription(
         self,
@@ -540,29 +547,30 @@ class WebhookManager:
         *,
         expected_revision: int,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_ENABLE_PERMISSION)
-        current = await self._required_subscription(subscription_id)
-        _require_expected_revision(expected_revision)
-        if current.status is not WebhookSubscriptionStatus.DISABLED:
-            raise WebhookSubscriptionConflictError(
-                "only disabled webhook subscriptions may be enabled"
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_ENABLE_PERMISSION)
+            current = await self._required_subscription(subscription_id)
+            _require_expected_revision(expected_revision)
+            if current.status is not WebhookSubscriptionStatus.DISABLED:
+                raise WebhookSubscriptionConflictError(
+                    "only disabled webhook subscriptions may be enabled"
+                )
+            updated = replace(
+                current,
+                status=WebhookSubscriptionStatus.ACTIVE,
+                updated_at=max(self._now(), current.updated_at),
+                disabled_at=None,
+                revoked_at=None,
+                revision=current.revision + 1,
             )
-        updated = replace(
-            current,
-            status=WebhookSubscriptionStatus.ACTIVE,
-            updated_at=max(self._now(), current.updated_at),
-            disabled_at=None,
-            revoked_at=None,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_subscription(
-            current,
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._increment(mutations=1)
-        await self._signal_subscription("enable", updated, context)
-        return WebhookSubscriptionView.from_subscription(updated)
+            updated = await self._replace_subscription(
+                current,
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._increment(mutations=1)
+            await self._signal_subscription("enable", updated, context)
+            return WebhookSubscriptionView.from_subscription(updated)
 
     async def revoke_subscription(
         self,
@@ -571,27 +579,28 @@ class WebhookManager:
         *,
         expected_revision: int,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_REVOKE_PERMISSION)
-        current = await self._required_subscription(subscription_id)
-        _require_expected_revision(expected_revision)
-        if current.status is WebhookSubscriptionStatus.REVOKED:
-            raise WebhookSubscriptionConflictError("revoked webhook subscription is terminal")
-        now = max(self._now(), current.updated_at)
-        updated = replace(
-            current,
-            status=WebhookSubscriptionStatus.REVOKED,
-            updated_at=now,
-            revoked_at=now,
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_subscription(
-            current,
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._increment(mutations=1)
-        await self._signal_subscription("revoke", updated, context)
-        return WebhookSubscriptionView.from_subscription(updated)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_REVOKE_PERMISSION)
+            current = await self._required_subscription(subscription_id)
+            _require_expected_revision(expected_revision)
+            if current.status is WebhookSubscriptionStatus.REVOKED:
+                raise WebhookSubscriptionConflictError("revoked webhook subscription is terminal")
+            now = max(self._now(), current.updated_at)
+            updated = replace(
+                current,
+                status=WebhookSubscriptionStatus.REVOKED,
+                updated_at=now,
+                revoked_at=now,
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_subscription(
+                current,
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._increment(mutations=1)
+            await self._signal_subscription("revoke", updated, context)
+            return WebhookSubscriptionView.from_subscription(updated)
 
     async def rotate_signing_key(
         self,
@@ -602,50 +611,53 @@ class WebhookManager:
         secret_ref: SecretRef,
         lease_ttl: timedelta | None = None,
     ) -> WebhookSubscriptionView:
-        await self._require(context, WEBHOOK_SUBSCRIPTIONS_ROTATE_PERMISSION)
-        current = await self._required_subscription(subscription_id)
-        _require_expected_revision(expected_revision)
-        signing = WebhookSigningPolicy(
-            secret_ref=secret_ref,
-            scheme=current.signing.scheme,
-            lease_ttl=current.signing.lease_ttl if lease_ttl is None else lease_ttl,
-        )
-        if signing == current.signing:
-            raise ValueError("webhook signing-key rotation requires a new reference or lease")
-        updated = replace(
-            current,
-            signing=signing,
-            updated_at=max(self._now(), current.updated_at),
-            revision=current.revision + 1,
-        )
-        updated = await self._replace_subscription(
-            current,
-            updated,
-            expected_revision=expected_revision,
-        )
-        await self._increment(mutations=1)
-        await self._signal_subscription("rotate_signing_key", updated, context)
-        return WebhookSubscriptionView.from_subscription(updated)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_SUBSCRIPTIONS_ROTATE_PERMISSION)
+            current = await self._required_subscription(subscription_id)
+            _require_expected_revision(expected_revision)
+            signing = WebhookSigningPolicy(
+                secret_ref=secret_ref,
+                scheme=current.signing.scheme,
+                lease_ttl=current.signing.lease_ttl if lease_ttl is None else lease_ttl,
+            )
+            if signing == current.signing:
+                raise ValueError("webhook signing-key rotation requires a new reference or lease")
+            updated = replace(
+                current,
+                signing=signing,
+                updated_at=max(self._now(), current.updated_at),
+                revision=current.revision + 1,
+            )
+            updated = await self._replace_subscription(
+                current,
+                updated,
+                expected_revision=expected_revision,
+            )
+            await self._increment(mutations=1)
+            await self._signal_subscription("rotate_signing_key", updated, context)
+            return WebhookSubscriptionView.from_subscription(updated)
 
     async def list_deliveries(
         self,
         context: SecurityContext,
         request: WebhookPageRequest = DEFAULT_WEBHOOK_PAGE_REQUEST,
     ) -> WebhookDeliveryViewPage:
-        await self._require(context, WEBHOOK_DELIVERIES_READ_PERMISSION)
-        page = await self._deliveries.list(request)
-        await self._increment(reads=1)
-        return _delivery_page(page)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_DELIVERIES_READ_PERMISSION)
+            page = await self._deliveries.list(request)
+            await self._increment(reads=1)
+            return _delivery_page(page)
 
     async def get_delivery(
         self,
         delivery_id: UUID,
         context: SecurityContext,
     ) -> WebhookDeliveryView:
-        await self._require(context, WEBHOOK_DELIVERIES_READ_PERMISSION)
-        delivery = await self._required_delivery(delivery_id)
-        await self._increment(reads=1)
-        return WebhookDeliveryView.from_delivery(delivery)
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_DELIVERIES_READ_PERMISSION)
+            delivery = await self._required_delivery(delivery_id)
+            await self._increment(reads=1)
+            return WebhookDeliveryView.from_delivery(delivery)
 
     async def redrive_delivery(
         self,
@@ -654,34 +666,39 @@ class WebhookManager:
         *,
         scheduled_at: datetime | None = None,
     ) -> WebhookRedriveResult:
-        await self._require(context, WEBHOOK_REDRIVE_PERMISSION)
-        result = await self._recovery.redrive(
-            delivery_id,
-            context,
-            scheduled_at=scheduled_at,
-        )
-        await self._increment(mutations=1)
-        return result
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_REDRIVE_PERMISSION)
+            result = await self._recovery.redrive(
+                delivery_id,
+                context,
+                scheduled_at=scheduled_at,
+            )
+            await self._increment(mutations=1)
+            return result
 
     async def snapshot(self, context: SecurityContext) -> WebhookManagerSnapshot:
-        await self._require(context, WEBHOOK_HEALTH_READ_PERMISSION)
-        subscriptions = await self._subscriptions.snapshot()
-        deliveries = await self._deliveries.snapshot()
-        async with self._lock:
-            self._reads += 1
-            return WebhookManagerSnapshot(
-                closed=self._closed,
-                reads=self._reads,
-                mutations=self._mutations,
-                denied=self._denied,
-                conflicts=self._conflicts,
-                audit_failures=self._audit_failures,
-                observation_failures=self._observation_failures,
-                subscriptions=subscriptions,
-                deliveries=deliveries,
-            )
+        with self._operations.operation():
+            await self._require(context, WEBHOOK_HEALTH_READ_PERMISSION)
+            subscriptions = await self._subscriptions.snapshot()
+            deliveries = await self._deliveries.snapshot()
+            async with self._lock:
+                self._reads += 1
+                return WebhookManagerSnapshot(
+                    closed=self._closed,
+                    reads=self._reads,
+                    mutations=self._mutations,
+                    denied=self._denied,
+                    conflicts=self._conflicts,
+                    audit_failures=self._audit_failures,
+                    observation_failures=self._observation_failures,
+                    subscriptions=subscriptions,
+                    deliveries=deliveries,
+                )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 

@@ -16,6 +16,11 @@ from phoenix_os.agent.checkout_agent_tools import (
     CHECKOUT_TOOL_ADAPTER_ID,
     CHECKOUT_TOOL_RESOLVER_ID,
     MAX_CHECKOUT_READ_BASE64_CHUNKS,
+    is_checkout_target_unavailable,
+)
+from phoenix_os.agent.checkout_required_read_witness import (
+    RequiredCheckoutReadWitnessPolicy,
+    project_optional_witness,
 )
 from phoenix_os.agent.checkout_workspace import MAX_CHECKOUT_TEXT_READ_BYTES
 from phoenix_os.agent.contracts import (
@@ -107,6 +112,24 @@ def is_checkout_read_durable_binding(binding: DurableToolAttemptBinding) -> bool
     )
 
 
+def is_checkout_read_unavailable(
+    binding: DurableToolAttemptBinding,
+    result: ToolInvocationResult,
+) -> bool:
+    """Return whether one exact checkout read answered that its target is unavailable."""
+
+    invocation = binding.invocation
+    return (
+        is_checkout_read_durable_binding(binding)
+        and result.status is ToolResultStatus.SUCCEEDED
+        and result.run_id == invocation.run_id
+        and result.step_id == invocation.step_id
+        and result.call_id == invocation.call_id
+        and result.tool_id == invocation.tool_id
+        and is_checkout_target_unavailable(None, invocation.arguments, result.output)
+    )
+
+
 def checkout_read_durable_usage(metadata: Mapping[str, str]) -> tuple[int, int]:
     """Return validated authoritative checkout read count and cumulative bytes."""
 
@@ -179,6 +202,17 @@ class CheckoutReadCumulativeByteBudget:
 class CheckoutReadDurableResultMetadataProjectorFactory:
     """Convert exact checkout read results into one-use content-free checkpoint projectors."""
 
+    def __init__(
+        self,
+        *,
+        required_read_policy: RequiredCheckoutReadWitnessPolicy | None = None,
+    ) -> None:
+        if required_read_policy is not None and not isinstance(
+            required_read_policy, RequiredCheckoutReadWitnessPolicy
+        ):
+            raise TypeError("required_read_policy must be typed")
+        self._required_read_policy = required_read_policy
+
     def create_projector(
         self,
         binding: DurableToolAttemptBinding,
@@ -191,14 +225,31 @@ class CheckoutReadDurableResultMetadataProjectorFactory:
 
         if not is_checkout_read_durable_binding(binding):
             return None
+        if is_checkout_read_unavailable(binding, result):
+            # Nothing was read, so read counters, bytes and witnesses must not advance.
+            return None
 
         evidence = _extract_checkout_read_evidence(binding, result)
-        return _CheckoutReadDurableMetadataProjector(evidence)
+        policy = self._required_read_policy
+        if policy is not None and evidence.run_id != policy.run_id:
+            raise AgentStateConflictError()
+        read_logical_path = binding.invocation.arguments.get("logical_path")
+        if policy is not None and not isinstance(read_logical_path, str):
+            raise AgentStateConflictError()
+        return _CheckoutReadDurableMetadataProjector(
+            evidence,
+            required_read_policy=policy,
+            read_logical_path=read_logical_path
+            if isinstance(read_logical_path, str) and policy is not None
+            else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class _CheckoutReadDurableMetadataProjector:
     evidence: CheckoutReadDurableEvidence
+    required_read_policy: RequiredCheckoutReadWitnessPolicy | None = None
+    read_logical_path: str | None = None
 
     def project_metadata(
         self,
@@ -240,7 +291,36 @@ class _CheckoutReadDurableMetadataProjector:
                 _LAST_BYTE_LENGTH_KEY: str(evidence.byte_length),
             }
         )
+        if self.required_read_policy is not None:
+            if self.read_logical_path is None:
+                raise AgentStateConflictError()
+            projected = project_optional_witness(
+                policy=self.required_read_policy,
+                current=current.metadata.metadata,
+                proposed=projected,
+                run_id=evidence.run_id,
+                step_id=evidence.step_id,
+                call_id=evidence.call_id,
+                logical_path=self.read_logical_path,
+                workspace_id=evidence.workspace_id,
+                registration_generation=evidence.registration_generation,
+                root_identity=evidence.root_identity,
+                file_identity=evidence.file_identity,
+                content_digest=evidence.content_digest,
+                byte_length=evidence.byte_length,
+                read_count=prior_count + 1,
+            )
         return projected
+
+
+def extract_checkout_read_evidence(
+    binding: DurableToolAttemptBinding,
+    result: ToolInvocationResult,
+) -> CheckoutReadDurableEvidence:
+    """Validate exact checkout read identity and payload without granting authority."""
+    if not is_checkout_read_durable_binding(binding):
+        raise AgentStateConflictError()
+    return _extract_checkout_read_evidence(binding, result)
 
 
 def _extract_checkout_read_evidence(

@@ -33,6 +33,7 @@ from phoenix_os.agent import (
 )
 from phoenix_os.agent.workspace_backing import WorkspaceBackingKey
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 from phoenix_os.state import MemoryStateStore, StateKey
 
 _NOW = datetime(2026, 8, 13, 4, tzinfo=UTC)
@@ -836,6 +837,8 @@ async def test_runtime_owner_close_is_bounded_when_store_suppresses_cancellation
         def __init__(self) -> None:
             self._limits = WorkspaceLimits()
             self._closed = False
+            self.release = asyncio.Event()
+            self.cancelled = asyncio.Event()
 
         @property
         def closed(self) -> bool:
@@ -870,7 +873,9 @@ async def test_runtime_owner_close_is_bounded_when_store_suppresses_cancellation
             except asyncio.CancelledError:
                 # Simulate a hostile provider that suppresses the first
                 # cancellation and keeps its close coroutine alive.
-                await asyncio.Future()
+                self.cancelled.set()
+                await self.release.wait()
+                self._closed = True
 
     store = _SlowCloseStore()
     owner = AgentWorkspaceRuntimeOwner(
@@ -883,7 +888,13 @@ async def test_runtime_owner_close_is_bounded_when_store_suppresses_cancellation
     )
     await owner.start(RuntimeContext(services={}))
 
-    await asyncio.wait_for(owner.close(), timeout=0.2)
-
-    assert owner.closed is True
-    assert owner.running is False
+    try:
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(owner.close(), timeout=0.2)
+        assert owner.closed is False
+        assert owner.running is False
+        await asyncio.wait_for(store.cancelled.wait(), timeout=0.2)
+    finally:
+        store.release.set()
+        await owner.close()
+    assert owner.closed is True and store.closed is True

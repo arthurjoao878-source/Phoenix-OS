@@ -302,10 +302,9 @@ class AgentRunStateMachine:
         restored_budget = AgentRunBudget.restore(limits, budget)
         if budget.model_turns == 0 and budget.tool_calls == 0:
             status = AgentRunStatus.CREATED
-        elif budget.model_turns == budget.tool_calls:
-            status = AgentRunStatus.VALIDATING_RESULT
         else:
-            raise AgentStateConflictError()
+            # A discarded proposal keeps its model turn spent, without any tool call.
+            status = AgentRunStatus.VALIDATING_RESULT
 
         machine = cls(
             run_id,

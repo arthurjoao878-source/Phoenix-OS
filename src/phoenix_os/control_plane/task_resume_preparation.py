@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from phoenix_os.agent.contracts import AgentRunRequest
@@ -53,6 +54,7 @@ from phoenix_os.integrated_agent.durable_projection import (
 )
 from phoenix_os.integrated_agent.durable_recovery import IntegratedDurableResumeState
 from phoenix_os.integrated_agent.durable_run import integrated_durable_run_id
+from phoenix_os.integrated_agent.execution_guard import integrated_task_provenance
 from phoenix_os.policy import PrincipalType
 
 
@@ -166,8 +168,13 @@ async def prepare_same_lease_durable_task_resume(
     plan: NormalizedPlan | None,
     now: datetime,
     clock: Callable[[], datetime] | None = None,
+    restart_from_task: bool = False,
 ) -> PreparedSameLeaseDurableTaskResume:
-    """Prepare an existing paused run for continuation without executing it."""
+    """Prepare an existing paused run for continuation without executing it.
+
+    ``restart_from_task`` continues the same run, budget, and deadline with a model
+    context that holds only the exact task again.
+    """
 
     if not isinstance(owner, ServerOwnedDurableIntegratedTaskRuntime):
         raise TypeError("owner must be ServerOwnedDurableIntegratedTaskRuntime")
@@ -194,6 +201,10 @@ async def prepare_same_lease_durable_task_resume(
     _require_timezone_aware(now)
     if clock is not None and not callable(clock):
         raise TypeError("clock must be callable or None")
+    if type(restart_from_task) is not bool:
+        raise TypeError("restart_from_task must be bool")
+    if restart_from_task and (plan is not None or provenance != integrated_task_provenance(task)):
+        raise TaskResumePreparationError()
     selected_clock: Callable[[], datetime] = (lambda: now) if clock is None else clock
 
     planner = owner.planner
@@ -248,6 +259,7 @@ async def prepare_same_lease_durable_task_resume(
             provenance=provenance,
             budget_usage=budget_usage,
             plan=plan,
+            restart_from_task=restart_from_task,
         )
         compatibility = owner.durable_stack.compatibility_validator.validate(checkpoint)
         if compatibility.agent_id != checkpoint.metadata.agent_id or not compatibility.compatible:
@@ -303,6 +315,7 @@ async def prepare_same_lease_durable_task_resume(
             lease=authoritative_lease,
             now=normalization_now,
             clock=selected_clock,
+            restart_provenance=provenance if restart_from_task else None,
         )
         now = normalization_now
         _require_resumable_checkpoint(checkpoint, durable_run_id=durable_run_id, request=request)
@@ -402,6 +415,7 @@ def _require_reviewed_binding_inputs(
     provenance: IntegratedDataProvenance,
     budget_usage: IntegratedBudgetUsage,
     plan: NormalizedPlan | None,
+    restart_from_task: bool,
 ) -> None:
     if (
         checkpoint.agent_run_id != request.run_id
@@ -412,7 +426,11 @@ def _require_reviewed_binding_inputs(
         or projection.execution_profile_generation != owner.profile.generation
         or projection.budget_extension_usage != budget_usage
         or projection.data_flow_context_digest is None
-        or projection.data_flow_context_digest != integrated_data_flow_context_digest(provenance)
+        or (
+            not restart_from_task
+            and projection.data_flow_context_digest
+            != integrated_data_flow_context_digest(provenance)
+        )
     ):
         raise TaskResumePreparationError()
     expected_revision = projection.plan_revision
@@ -509,8 +527,17 @@ async def _release_prepared_scope(
     if now is not None:
         try:
             current = await lease_manager.get_current(durable_lease.run_id, now=now)
-            if current == durable_lease:
-                await lease_manager.release(durable_lease, now=now)
+            # Renewal during the continuation keeps the identity and moves only the expiry.
+            if (
+                current is not None
+                and replace(
+                    current,
+                    acquired_at=durable_lease.acquired_at,
+                    expires_at=durable_lease.expires_at,
+                )
+                == durable_lease
+            ):
+                await lease_manager.release(current, now=now)
         except BaseException as exception:
             if failure is None:
                 failure = exception

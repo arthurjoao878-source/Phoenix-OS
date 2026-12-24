@@ -3,7 +3,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -46,6 +46,7 @@ from phoenix_os.agent.durable_sqlite import (
 from phoenix_os.agent.errors import (
     AgentCodecError,
     AgentLimitExceededError,
+    AgentServiceUnavailableError,
     AgentStateConflictError,
 )
 from phoenix_os.agent.state import AgentBudgetSnapshot
@@ -1933,3 +1934,212 @@ async def test_sqlite_repeated_restart_preserves_original_deadline_and_expiry_bo
     assert authoritative is not None
     assert authoritative.metadata.budget.deadline == original_deadline
     await final.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_transfer_missing_current_table_is_not_recreated(tmp_path: Path) -> None:
+    path = _path(tmp_path)
+    store = SQLiteDurableRunStore(path)
+    await store.get_store_freshness()
+    await store.close()
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP TABLE durable_leases")
+    reopened = SQLiteDurableRunStore(path)
+    try:
+        with pytest.raises(AgentCodecError):
+            await reopened.get_store_freshness()
+    finally:
+        await reopened.close()
+    with sqlite3.connect(path) as connection:
+        assert (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'durable_leases'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_codex_transfer_composition_rejects_distinct_witness_paths(tmp_path: Path) -> None:
+    path = _path(tmp_path)
+    manager = SQLiteDurableLeaseManager(path, freshness_witness_path=tmp_path / "other")
+    with pytest.raises(ValueError):
+        SQLiteDurableRunStore(path, lease_manager=manager)
+
+
+@pytest.mark.asyncio
+async def test_codex_transfer_stale_publication_does_not_regress_witness(tmp_path: Path) -> None:
+    path = _path(tmp_path)
+    first = SQLiteDurableRunStore(path)
+    second = SQLiteDurableRunStore(path)
+    try:
+        initial = await first.get_store_freshness()
+        await second.get_store_freshness()
+        assert initial.store_generation is not None
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "UPDATE durable_meta SET store_generation = ?", (initial.store_generation + 2,)
+            )
+        advanced = await second.get_store_freshness()
+        first._database.publish_store_generation(initial.store_generation + 1)
+        current = await first.get_store_freshness()
+        assert current.store_generation == advanced.store_generation == initial.store_generation + 2
+        assert current.witness_generation == advanced.witness_generation
+    finally:
+        await second.close()
+        await first.close()
+
+
+async def test_codex_transfer_rollback_denied_quarantines_durable_connection(
+    tmp_path: Path,
+) -> None:
+    manager = SQLiteDurableLeaseManager(_path(tmp_path))
+    lease = await manager.acquire(DURABLE_RUN_ID, owner_id="fixture", now=NOW)
+    connection = manager._database.connection
+    assert connection is not None
+
+    def authorizer(action: Any, arg1: Any, arg2: Any, database: Any, trigger: Any) -> Any:
+        if action == sqlite3.SQLITE_TRANSACTION and arg1 == "ROLLBACK":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection.set_authorizer(authorizer)
+    try:
+        with pytest.raises(AgentServiceUnavailableError):
+            async with manager.guard_current(lease, now=NOW):
+                raise ValueError("synthetic guarded failure")
+        with pytest.raises(AgentServiceUnavailableError):
+            await manager.get_current(DURABLE_RUN_ID, now=NOW)
+    finally:
+        await manager.close()
+    reopened = SQLiteDurableLeaseManager(_path(tmp_path))
+    try:
+        assert await reopened.get_current(DURABLE_RUN_ID, now=NOW) == lease
+    finally:
+        await reopened.close()
+
+
+async def test_codex_transfer_unexpected_transaction_quarantined(tmp_path: Path) -> None:
+    store = SQLiteDurableRunStore(_path(tmp_path))
+    await store.create(_checkpoint(1))
+    connection = store._database.connection
+    assert connection is not None
+    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("UPDATE durable_runs SET recovery_attempts = 7")
+    try:
+        with pytest.raises(AgentServiceUnavailableError):
+            await store.get_current(DURABLE_RUN_ID)
+        with pytest.raises(AgentServiceUnavailableError):
+            await store.get_recovery_attempt_count(DURABLE_RUN_ID)
+    finally:
+        await store.close()
+    reopened = SQLiteDurableRunStore(_path(tmp_path))
+    try:
+        assert await reopened.get_recovery_attempt_count(DURABLE_RUN_ID) == 0
+    finally:
+        await reopened.close()
+
+
+async def test_codex_transfer_lost_commit_ack_quarantines_without_replaying(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = sqlite3.connect
+    path = _path(tmp_path)
+
+    class AckLoss(sqlite3.Connection):
+        fail_commit = False
+
+        def execute(self, sql: Any, parameters: Any = (), /) -> Any:
+            result = super().execute(sql, parameters)
+            if sql == "COMMIT" and self.fail_commit:
+                self.fail_commit = False
+                raise sqlite3.OperationalError("synthetic lost ACK")
+            return result
+
+    def connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(database) == path:
+            kwargs["factory"] = AckLoss
+        return original(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    manager = SQLiteDurableLeaseManager(path)
+    lease = await manager.acquire(DURABLE_RUN_ID, owner_id="fixture", now=NOW)
+    conn = manager._database.connection
+    assert isinstance(conn, AckLoss)
+    # The first COMMIT belongs to the preflight. Inject after it so the
+    # release mutation itself commits and loses its acknowledgement.
+    real_commit = manager._database._commit
+    calls = 0
+
+    def commit(connection: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            conn.fail_commit = True
+        real_commit(connection)
+
+    monkeypatch.setattr(manager._database, "_commit", commit)
+    try:
+        with pytest.raises(AgentServiceUnavailableError):
+            await manager.release(lease, now=NOW)
+        with pytest.raises(AgentServiceUnavailableError):
+            await manager.release(lease, now=NOW)
+    finally:
+        await manager.close()
+    reopened = SQLiteDurableLeaseManager(path)
+    try:
+        assert await reopened.get_current(DURABLE_RUN_ID, now=NOW) is None
+    finally:
+        await reopened.close()
+
+
+async def test_codex_transfer_missing_witness_blocks_lease_authority(tmp_path: Path) -> None:
+    store = SQLiteDurableRunStore(_path(tmp_path))
+    await store.create(_checkpoint(1))
+    manager = store.lease_manager
+    lease = await manager.acquire(DURABLE_RUN_ID, owner_id="fixture", now=NOW)
+    store.freshness_witness_path.unlink()
+    try:
+        assert await manager.get_current(DURABLE_RUN_ID, now=NOW) == lease
+        with pytest.raises(AgentStateConflictError):
+            await manager.require_current(lease, now=NOW)
+        with pytest.raises(AgentStateConflictError):
+            await manager.renew(lease, now=NOW)
+        with pytest.raises(AgentStateConflictError):
+            async with manager.guard_current(lease, now=NOW):
+                pytest.fail("stale witness must not authorize guarded execution")
+        await manager.release(lease, now=NOW)
+    finally:
+        await store.close()
+
+
+async def test_codex_transfer_close_waiters_do_not_skip_drain(tmp_path: Path) -> None:
+    store = SQLiteDurableRunStore(_path(tmp_path))
+    await store.create(_checkpoint(1))
+    async with store._database.lock:
+        first = asyncio.create_task(store.close())
+        await asyncio.sleep(0)
+        second = asyncio.create_task(store.close())
+        await asyncio.sleep(0)
+        assert not first.done()
+        assert not second.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not second.done()
+    await second
+    assert store._database.closed
+    assert store.lease_manager.closed
+
+
+async def test_codex_transfer_cached_schema_change_is_rejected(tmp_path: Path) -> None:
+    path = _path(tmp_path)
+    store = SQLiteDurableRunStore(path)
+    await store.create(_checkpoint(1))
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP INDEX durable_runs_recovery")
+    try:
+        with pytest.raises(AgentCodecError):
+            await store.get_current(DURABLE_RUN_ID)
+    finally:
+        await store.close()

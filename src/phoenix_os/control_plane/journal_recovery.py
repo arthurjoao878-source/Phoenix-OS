@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.control_plane.commands import ControlPlaneCommandAction
 from phoenix_os.control_plane.errors import (
     ControlPlaneCommandJournalConflictError,
@@ -24,6 +25,7 @@ from phoenix_os.control_plane.journal_contracts import (
     ControlPlaneCommandJournalStatus,
 )
 from phoenix_os.jobs import JobRecord, JobStatus
+from phoenix_os.runtime.errors import RuntimeStateError, ShutdownUnconfirmedError
 from phoenix_os.workflows import WorkflowRecord, WorkflowStatus
 
 type ControlPlaneCommandRecoveryClock = Callable[[], datetime]
@@ -218,6 +220,7 @@ class ControlPlaneCommandRecoveryService:
     ) -> None:
         if not callable(clock):
             raise TypeError("clock must be callable")
+        self._operations = ServiceOperationDrain(RuntimeStateError)
         self._repository = repository
         self._probe = probe
         self._clock = clock
@@ -228,54 +231,59 @@ class ControlPlaneCommandRecoveryService:
         limit: int = 100,
         now: datetime | None = None,
     ) -> ControlPlaneCommandRecoveryBatch:
-        if limit <= 0 or limit > MAX_COMMAND_JOURNAL_PAGE_SIZE:
-            raise ValueError(
-                f"recovery limit must be between 1 and {MAX_COMMAND_JOURNAL_PAGE_SIZE}"
+        with self._operations.operation():
+            if limit <= 0 or limit > MAX_COMMAND_JOURNAL_PAGE_SIZE:
+                raise ValueError(
+                    f"recovery limit must be between 1 and {MAX_COMMAND_JOURNAL_PAGE_SIZE}"
+                )
+            recovered_at = self._clock() if now is None else now
+            if recovered_at.tzinfo is None:
+                raise ValueError("recovery time must be timezone-aware")
+            page = await self._repository.list_page(
+                ControlPlaneCommandJournalPageRequest(limit=limit)
             )
-        recovered_at = self._clock() if now is None else now
-        if recovered_at.tzinfo is None:
-            raise ValueError("recovery time must be timezone-aware")
-        page = await self._repository.list_page(ControlPlaneCommandJournalPageRequest(limit=limit))
-        eligible = tuple(record for record in reversed(page.items) if not record.status.terminal)
-        recovered: list[ControlPlaneCommandJournalRecord] = []
-        deferred = 0
-        conflicts = 0
-        failures = 0
-        for record in eligible:
-            try:
-                decision = await self._probe.probe(record)
-                if decision.disposition is ControlPlaneCommandRecoveryDisposition.DEFERRED:
-                    deferred += 1
-                    continue
-                status = (
-                    ControlPlaneCommandJournalStatus.SUCCEEDED
-                    if decision.disposition is ControlPlaneCommandRecoveryDisposition.SUCCEEDED
-                    else ControlPlaneCommandJournalStatus.FAILED
-                )
-                updated = await self._repository.transition(
-                    record.command_id,
-                    expected_revision=record.revision,
-                    status=status,
-                    updated_at=recovered_at,
-                    result_code=decision.result_code,
-                )
-            except asyncio.CancelledError:
-                raise
-            except ControlPlaneCommandJournalConflictError:
-                conflicts += 1
-            except Exception:
-                failures += 1
-            else:
-                recovered.append(updated)
-        return ControlPlaneCommandRecoveryBatch(
-            scanned=len(page.items),
-            eligible=len(eligible),
-            recovered=len(recovered),
-            deferred=deferred,
-            conflicts=conflicts,
-            failures=failures,
-            records=tuple(recovered),
-        )
+            eligible = tuple(
+                record for record in reversed(page.items) if not record.status.terminal
+            )
+            recovered: list[ControlPlaneCommandJournalRecord] = []
+            deferred = 0
+            conflicts = 0
+            failures = 0
+            for record in eligible:
+                try:
+                    decision = await self._probe.probe(record)
+                    if decision.disposition is ControlPlaneCommandRecoveryDisposition.DEFERRED:
+                        deferred += 1
+                        continue
+                    status = (
+                        ControlPlaneCommandJournalStatus.SUCCEEDED
+                        if decision.disposition is ControlPlaneCommandRecoveryDisposition.SUCCEEDED
+                        else ControlPlaneCommandJournalStatus.FAILED
+                    )
+                    updated = await self._repository.transition(
+                        record.command_id,
+                        expected_revision=record.revision,
+                        status=status,
+                        updated_at=recovered_at,
+                        result_code=decision.result_code,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ControlPlaneCommandJournalConflictError:
+                    conflicts += 1
+                except Exception:
+                    failures += 1
+                else:
+                    recovered.append(updated)
+            return ControlPlaneCommandRecoveryBatch(
+                scanned=len(page.items),
+                eligible=len(eligible),
+                recovered=len(recovered),
+                deferred=deferred,
+                conflicts=conflicts,
+                failures=failures,
+                records=tuple(recovered),
+            )
 
 
 class ControlPlaneCommandRecoveryWorkerState(StrEnum):
@@ -361,6 +369,9 @@ class ControlPlaneCommandRecoveryWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
+        self._tick_operations = ServiceOperationDrain(ControlPlaneCommandRecoveryWorkerStateError)
 
     @property
     def state(self) -> ControlPlaneCommandRecoveryWorkerState:
@@ -379,22 +390,60 @@ class ControlPlaneCommandRecoveryWorker:
                 name=f"phoenix-command-recovery:{self._worker}",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations, self._service._operations)
+
+    def _require_drain_caller(self) -> None:
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise ControlPlaneCommandRecoveryWorkerStateError(
+                "cannot drain worker from owned operation"
+            )
+
+    def request_worker_drain(self) -> None:
+        if self.state is ControlPlaneCommandRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        self._state = ControlPlaneCommandRecoveryWorkerState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        if self.state is ControlPlaneCommandRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        if self._state is not ControlPlaneCommandRecoveryWorkerState.STOPPING:
+            raise ControlPlaneCommandRecoveryWorkerStateError(
+                "worker drain must be requested first"
+            )
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "maintenance loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "maintenance loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object) -> None:
         del context
-        async with self._state_lock:
-            if self._state is ControlPlaneCommandRecoveryWorkerState.STOPPED:
-                return
-            if self._state is ControlPlaneCommandRecoveryWorkerState.CREATED:
-                self._state = ControlPlaneCommandRecoveryWorkerState.STOPPING
-            elif self._state is ControlPlaneCommandRecoveryWorkerState.RUNNING:
-                self._state = ControlPlaneCommandRecoveryWorkerState.STOPPING
-                self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = ControlPlaneCommandRecoveryWorkerState.STOPPED
+        if self.state is ControlPlaneCommandRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        async with self._stop_lock:
+            self.request_worker_drain()
+            await self.wait_worker_drained()
+            async with self._state_lock:
+                self._task = None
+                self._state = ControlPlaneCommandRecoveryWorkerState.STOPPED
 
     async def run_once(
         self,
@@ -409,23 +458,32 @@ class ControlPlaneCommandRecoveryWorker:
         if tick_at.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         async with self._tick_lock:
-            self._ticks += 1
-            self._last_tick_at = tick_at
-            try:
-                batch = await self._service.recover(limit=self._batch_size, now=tick_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return ControlPlaneCommandRecoveryBatch(0, 0, 0, 0, 0, 0)
-            self._scanned += batch.scanned
-            self._recovered += batch.recovered
-            self._deferred += batch.deferred
-            self._conflicts += batch.conflicts
-            self._failures += batch.failures
-            self._last_error = None
-            return batch
+            if self._state is not ControlPlaneCommandRecoveryWorkerState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return ControlPlaneCommandRecoveryBatch(0, 0, 0, 0, 0, 0)
+                raise ControlPlaneCommandRecoveryWorkerStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    self._last_tick_at = tick_at
+                    try:
+                        batch = await self._service.recover(limit=self._batch_size, now=tick_at)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return ControlPlaneCommandRecoveryBatch(0, 0, 0, 0, 0, 0)
+                    self._scanned += batch.scanned
+                    self._recovered += batch.recovered
+                    self._deferred += batch.deferred
+                    self._conflicts += batch.conflicts
+                    self._failures += batch.failures
+                    self._last_error = None
+                    return batch
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> ControlPlaneCommandRecoveryWorkerSnapshot:
         async with self._state_lock:

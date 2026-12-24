@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.events import BusClosedError, Event, EventBus, Subscription
 from phoenix_os.webhooks.contracts import (
     MAX_WEBHOOK_PAGE_SIZE,
@@ -120,6 +121,7 @@ class WebhookDeliveryScheduler:
         self._deliveries = deliveries
         self._clock = resolved_clock
         self._closed = False
+        self._operations = ServiceOperationDrain(WebhookDeliverySchedulerClosedError)
         self._lock = asyncio.Lock()
 
     @property
@@ -127,72 +129,78 @@ class WebhookDeliveryScheduler:
         return self._closed
 
     async def schedule(self, event: Event) -> WebhookScheduleResult:
-        if not isinstance(event, Event):
-            raise TypeError("event must be Event")
+        with self._operations.operation():
+            if not isinstance(event, Event):
+                raise TypeError("event must be Event")
 
-        async with self._lock:
-            self._ensure_open()
-            event_type = await self._registry.describe(event.name)
-            candidates = await self._matching_subscriptions(event_type.name)
-            if not candidates:
+            async with self._lock:
+                self._ensure_open()
+                event_type = await self._registry.describe(event.name)
+                candidates = await self._matching_subscriptions(event_type.name)
+                if not candidates:
+                    return WebhookScheduleResult(
+                        event_id=event.id,
+                        event_type=event_type.name,
+                        considered=0,
+                        matched=0,
+                        filtered=0,
+                        duplicates=0,
+                        deliveries=(),
+                    )
+
+                payload = await self._registry.serialize(event)
+                created_at = self._now()
+                scheduled: list[WebhookDelivery] = []
+                filtered = 0
+                duplicates = 0
+
+                for subscription in candidates:
+                    if not _matches_resource_filters(subscription, payload):
+                        filtered += 1
+                        continue
+
+                    deduplication_key = webhook_delivery_deduplication_key(
+                        subscription.id,
+                        event.id,
+                    )
+                    existing = await self._deliveries.get_by_deduplication_key(deduplication_key)
+                    if existing is not None:
+                        duplicates += 1
+                        continue
+
+                    delivery = new_webhook_delivery(
+                        subscription,
+                        event,
+                        payload,
+                        created_at=created_at,
+                    )
+                    try:
+                        await self._deliveries.add(delivery)
+                    except WebhookDeliveryAlreadyExistsError:
+                        existing = await self._deliveries.get_by_deduplication_key(
+                            deduplication_key
+                        )
+                        if existing is None:
+                            raise
+                        duplicates += 1
+                    else:
+                        scheduled.append(delivery)
+
+                matched = len(scheduled) + duplicates
                 return WebhookScheduleResult(
                     event_id=event.id,
                     event_type=event_type.name,
-                    considered=0,
-                    matched=0,
-                    filtered=0,
-                    duplicates=0,
-                    deliveries=(),
+                    considered=len(candidates),
+                    matched=matched,
+                    filtered=filtered,
+                    duplicates=duplicates,
+                    deliveries=tuple(scheduled),
                 )
-
-            payload = await self._registry.serialize(event)
-            created_at = self._now()
-            scheduled: list[WebhookDelivery] = []
-            filtered = 0
-            duplicates = 0
-
-            for subscription in candidates:
-                if not _matches_resource_filters(subscription, payload):
-                    filtered += 1
-                    continue
-
-                deduplication_key = webhook_delivery_deduplication_key(
-                    subscription.id,
-                    event.id,
-                )
-                existing = await self._deliveries.get_by_deduplication_key(deduplication_key)
-                if existing is not None:
-                    duplicates += 1
-                    continue
-
-                delivery = new_webhook_delivery(
-                    subscription,
-                    event,
-                    payload,
-                    created_at=created_at,
-                )
-                try:
-                    await self._deliveries.add(delivery)
-                except WebhookDeliveryAlreadyExistsError:
-                    existing = await self._deliveries.get_by_deduplication_key(deduplication_key)
-                    if existing is None:
-                        raise
-                    duplicates += 1
-                else:
-                    scheduled.append(delivery)
-
-            matched = len(scheduled) + duplicates
-            return WebhookScheduleResult(
-                event_id=event.id,
-                event_type=event_type.name,
-                considered=len(candidates),
-                matched=matched,
-                filtered=filtered,
-                duplicates=duplicates,
-                deliveries=tuple(scheduled),
-            )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 

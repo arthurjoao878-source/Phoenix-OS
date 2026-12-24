@@ -1238,3 +1238,146 @@ async def test_same_lease_resume_execution_owner_releases_after_pre_cancelled_co
         if runtime_started:
             await environment.owner.runtime.stop(runtime_context)
         await environment.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "denied",
+        "stale",
+        "held",
+        "wrong_version",
+        "prepared",
+        "policy_deny",
+        "missing_session",
+        "lease_replaced",
+        "incompatible",
+    ],
+)
+async def test_mark_interrupted_model_requires_exact_current_authority(case: str) -> None:
+    from phoenix_os.agent.errors import AgentAuthorizationRejectedError, AgentStateConflictError
+    from phoenix_os.authority import AuthorityFreshnessRejectedError
+    from phoenix_os.control_plane.task_interrupted_recovery import mark_interrupted_model
+    from phoenix_os.policy import PolicyEffect, PolicyRule
+
+    env = await _environment(pause_for_context_resupply=False)
+    stack = env.durable_stack
+    manager = stack.lease_manager
+    recorder = stack.attempt_recorder
+    assert recorder is not None
+    lease = await manager.acquire(env.durable_run_id, owner_id="setup", now=_NOW)
+    try:
+        prepared = await recorder.prepare_model_attempt(
+            env.durable_run_id,
+            expected_version=env.checkpoint.run_version,
+            lease=lease,
+            external_request_digest=_digest("e"),
+            now=_NOW,
+        )
+        attempt = prepared.metadata.active_attempt
+        assert attempt is not None
+        current = prepared
+        if case != "prepared":
+            current = await recorder.mark_started(
+                env.durable_run_id,
+                attempt.attempt_id,
+                expected_version=prepared.run_version,
+                lease=lease,
+                now=_NOW,
+            )
+        if case != "held":
+            await manager.release(lease, now=_NOW)
+
+        from phoenix_os.agent.durable_contracts import DurableLease
+
+        replacement: DurableLease | None = None
+
+        class Freshness:
+            calls = 0
+
+            async def validate(self, context: SecurityContext) -> None:
+                assert context.session_id is not None
+                nonlocal replacement
+                self.calls += 1
+                if case == "lease_replaced" and self.calls == 2:
+                    old = await manager.get_current(env.durable_run_id, now=_NOW)
+                    assert old is not None
+                    await manager.release(old, now=_NOW)
+                    replacement = await manager.acquire(
+                        env.durable_run_id, owner_id="other-owner", now=_NOW
+                    )
+                if case == "stale" and self.calls == 2:
+                    raise AuthorityFreshnessRejectedError("stale")
+
+        context = replace(
+            env.authority.context,
+            permissions=(frozenset() if case == "denied" else frozenset({"agent.reconcile"})),
+            session_id=None
+            if case == "missing_session"
+            else UUID("65000000-0000-4000-8000-000000000001"),
+        )
+        authority = TaskExecutionAuthority(policy=env.policy, context=context)
+        if case == "policy_deny":
+            await env.policy.register(
+                PolicyRule(
+                    rule_id="explicit-recovery-deny",
+                    effect=PolicyEffect.DENY,
+                    actions=frozenset({"agent.reconcile"}),
+                    priority=100,
+                    reason="test explicit denial",
+                )
+            )
+        if case == "incompatible":
+            from phoenix_os.agent.durable_recovery import StartupDurableRecoveryCoordinator
+
+            incompatible = StartupDurableRecoveryCoordinator(
+                store=stack.store,
+                lease_manager=manager,
+                compatibility_validator=StaticDurableCompatibilityValidator(()),
+                metadata_projector=IntegratedDurableCheckpointMetadataProjector(),
+                history_validator=create_integrated_checkout_durable_history_validator(),
+            )
+            owner = replace(
+                env.owner, durable_stack=replace(stack, recovery_coordinator=incompatible)
+            )
+        else:
+            owner = env.owner
+
+        async def recover() -> CheckpointEnvelope:
+            return await mark_interrupted_model(
+                owner=owner,
+                authority=authority,
+                freshness=Freshness(),
+                run_id=env.request.run_id,
+                expected_version=current.run_version.value + (1 if case == "wrong_version" else 0),
+                lease_owner_id="recovery",
+                clock=lambda: _NOW,
+            )
+
+        if case == "success":
+            result = await recover()
+            assert result.status is DurableRunStatus.INDETERMINATE_MODEL
+            assert result.previous_digest == current.digest
+            assert result.metadata.budget == current.metadata.budget
+            with pytest.raises(AgentStateConflictError):
+                await recover()
+            assert await stack.store.get_current(env.durable_run_id) == result
+        else:
+            error = (
+                AgentAuthorizationRejectedError
+                if case in {"denied", "stale", "policy_deny", "missing_session"}
+                else AgentStateConflictError
+            )
+            with pytest.raises(error):
+                await recover()
+            assert await stack.store.get_current(env.durable_run_id) == current
+        actual_lease = await manager.get_current(env.durable_run_id, now=_NOW)
+        assert actual_lease == (lease if case == "held" else replacement)
+        if replacement is not None:
+            await manager.release(replacement, now=_NOW)
+    finally:
+        if case == "held":
+            await manager.release(lease, now=_NOW)
+        await env.close()

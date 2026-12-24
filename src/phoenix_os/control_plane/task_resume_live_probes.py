@@ -10,6 +10,7 @@ from phoenix_os.agent.checkout_agent_tools import (
     CHECKOUT_READ_TOOL_ID,
     CheckoutToolAdapter,
 )
+from phoenix_os.agent.checkout_patch_agent_tool import CHECKOUT_PATCH_TOOL_ID
 from phoenix_os.agent.checkout_workspace import checkout_path_resource, checkout_prefix_resource
 from phoenix_os.agent.contracts import AgentRunId, AgentRunRequest
 from phoenix_os.agent.durable_cancellation import durable_cancellation_requested
@@ -346,6 +347,9 @@ def compose_server_owned_task_resume_live_probes(
             CHECKOUT_READ_TOOL_ID,
         }
     )
+
+    if CHECKOUT_PATCH_TOOL_ID in profile.tool_ids:
+        expected_tools |= {CHECKOUT_PATCH_TOOL_ID}
 
     if (
         frozenset(profile.tool_ids) != expected_tools

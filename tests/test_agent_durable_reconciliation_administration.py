@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -984,3 +985,46 @@ async def test_prepared_reconciliation_blocks_cleanup_lease_until_discard() -> N
     await leases.release(cleanup_lease, now=preparation.prepared_at)
     await administration.close()
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_transfer_uncertain_release_is_preserved_and_not_retried() -> None:
+    class FailingRelease(InMemoryDurableLeaseManager):
+        calls = 0
+
+        async def release(self, *args: Any, **kwargs: Any) -> None:
+            self.calls += 1
+            raise AgentStateConflictError()
+
+    limits = DurableRunLimits(
+        lease_duration=timedelta(minutes=1),
+        lease_renewal_interval=timedelta(seconds=20),
+    )
+    leases = FailingRelease(limits=limits)
+    store = InMemoryDurableRunStore(limits=limits, lease_manager=leases)
+    await store.create(_checkpoint())
+    administration = DurableReconciliationAdministration(
+        store=store,
+        lease_manager=leases,
+        applier=StoreBackedDurableReconciliationDispositionApplier(
+            store=store,
+            authorizer=_AllowAuthorizer(),
+        ),
+        audit=AuditLedger(),
+        clock=lambda: NOW + timedelta(seconds=5),
+    )
+    context = _context(AGENT_RECONCILE_ACTION)
+    preparation = await administration.prepare(
+        DURABLE_RUN_ID,
+        ATTEMPT_ID,
+        DurableRunVersion(1),
+        ReconciliationDecision.CANCEL_RUN,
+        context,
+    )
+    with pytest.raises(AgentServiceUnavailableError):
+        await administration.discard(preparation.id)
+    assert preparation.id in administration._preparations
+    assert len(administration._unconfirmed_releases) == 1
+    with pytest.raises(AgentServiceUnavailableError):
+        await administration.discard(preparation.id)
+    assert leases.calls == 1

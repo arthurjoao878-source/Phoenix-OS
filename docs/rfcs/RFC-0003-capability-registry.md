@@ -75,6 +75,22 @@ an asynchronous lock, but provider execution occurs outside the lock. An invocat
 provider snapshot resolved at its start, so later registration changes do not alter an in-flight
 call.
 
+## Invocation draining and runtime ownership
+
+Standalone close seals invocation and registration admission, waits for admitted
+invocations (including policy evaluation, provider execution and result notification),
+then clears registrations and confirms closure. Cancellation leaves admission sealed.
+A separate invocation-quiesce operation seals and drains invocation without removing
+registrations, so teardown can still unregister providers. Calls from a task already
+executing a capability cannot wait for their own drain.
+
+A runtime-owned registry shares task-scoped admission with its Event Bus. During
+shared drain, admitted tasks may finish same-task cross-resource continuations; no
+new independent invocation is admitted. Lifecycle notification permission does not
+grant capability admission. The runtime owns quiesce and close for its bound registry.
+Provider policy checks remain unchanged. Detached work is not counted as completed
+merely because its provider returned.
+
 ## Kernel integration
 
 `CapabilityHandler` translates a Kernel `Request` into an invocation and maps safe capability

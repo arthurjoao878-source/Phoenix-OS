@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.capabilities import CapabilityRegistry
 from phoenix_os.events import EventBus
 from phoenix_os.jobs.contracts import (
@@ -39,8 +40,10 @@ class JobScheduler:
         self._events = events
         self._source = normalized_source
         self._closed = False
+        self._closing = False
         self._runs = 0
         self._lock = asyncio.Lock()
+        self._operations = ServiceOperationDrain(JobSchedulerClosedError)
 
     @property
     def closed(self) -> bool:
@@ -53,43 +56,46 @@ class JobScheduler:
         job_id: JobId | None = None,
         now: datetime | None = None,
     ) -> JobRecord:
-        self._ensure_open()
-        created_at = datetime.now(UTC) if now is None else now
-        if created_at.tzinfo is None:
-            raise ValueError("now must be timezone-aware")
-        if job_id is None:
-            record = JobRecord(
-                spec=spec,
-                status=JobStatus.SCHEDULED,
-                created_at=created_at,
-                updated_at=created_at,
-                next_run_at=spec.schedule.run_at,
-            )
-        else:
-            record = JobRecord(
-                id=job_id,
-                spec=spec,
-                status=JobStatus.SCHEDULED,
-                created_at=created_at,
-                updated_at=created_at,
-                next_run_at=spec.schedule.run_at,
-            )
-        await self._repository.add(record)
-        await self._emit("job.scheduled", record)
-        return record
+        with self._operations.operation():
+            self._ensure_open()
+            created_at = datetime.now(UTC) if now is None else now
+            if created_at.tzinfo is None:
+                raise ValueError("now must be timezone-aware")
+            if job_id is None:
+                record = JobRecord(
+                    spec=spec,
+                    status=JobStatus.SCHEDULED,
+                    created_at=created_at,
+                    updated_at=created_at,
+                    next_run_at=spec.schedule.run_at,
+                )
+            else:
+                record = JobRecord(
+                    id=job_id,
+                    spec=spec,
+                    status=JobStatus.SCHEDULED,
+                    created_at=created_at,
+                    updated_at=created_at,
+                    next_run_at=spec.schedule.run_at,
+                )
+            await self._repository.add(record)
+            await self._emit("job.scheduled", record)
+            return record
 
     async def get(self, job_id: JobId) -> JobRecord | None:
-        self._ensure_open()
-        return await self._repository.get(job_id)
+        with self._operations.operation():
+            self._ensure_open()
+            return await self._repository.get(job_id)
 
     async def cancel(self, job_id: JobId, *, now: datetime | None = None) -> bool:
-        self._ensure_open()
-        cancelled_at = datetime.now(UTC) if now is None else now
-        result = await self._repository.cancel(job_id, now=cancelled_at)
-        record = await self._repository.get(job_id)
-        if result and record is not None:
-            await self._emit("job.cancelled", record)
-        return result
+        with self._operations.operation():
+            self._ensure_open()
+            cancelled_at = datetime.now(UTC) if now is None else now
+            result = await self._repository.cancel(job_id, now=cancelled_at)
+            record = await self._repository.get(job_id)
+            if result and record is not None:
+                await self._emit("job.cancelled", record)
+            return result
 
     async def run_due(
         self,
@@ -99,100 +105,106 @@ class JobScheduler:
         lease_ttl: timedelta = timedelta(seconds=30),
         limit: int = 100,
     ) -> tuple[JobRun, ...]:
-        self._ensure_open()
-        tick_at = datetime.now(UTC) if now is None else now
-        if tick_at.tzinfo is None:
-            raise ValueError("now must be timezone-aware")
-        async with self._lock:
+        with self._operations.operation():
             self._ensure_open()
-            due = await self._repository.list_due(tick_at, limit=limit)
-            runs: list[JobRun] = []
-            for candidate in due:
-                lease = await self._repository.claim(
-                    candidate.id,
-                    owner=worker,
-                    now=tick_at,
-                    lease_ttl=lease_ttl,
-                )
-                if lease is None:
-                    continue
-                started_at = tick_at
-                claimed = await self._repository.get(candidate.id)
-                if claimed is None:
-                    continue
-                await self._emit("job.started", claimed, attempt=lease.attempt)
-                try:
-                    result = await self._capabilities.invoke(
-                        candidate.spec.capability,
-                        candidate.spec.arguments,
-                        context=candidate.spec.context,
-                        deadline=candidate.spec.deadline,
+            tick_at = datetime.now(UTC) if now is None else now
+            if tick_at.tzinfo is None:
+                raise ValueError("now must be timezone-aware")
+            async with self._lock:
+                self._ensure_open()
+                due = await self._repository.list_due(tick_at, limit=limit)
+                runs: list[JobRun] = []
+                for candidate in due:
+                    lease = await self._repository.claim(
+                        candidate.id,
+                        owner=worker,
+                        now=tick_at,
+                        lease_ttl=lease_ttl,
                     )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exception:
-                    finished_at = datetime.now(UTC) if now is None else tick_at
-                    updated = await self._repository.fail(
-                        lease,
-                        _safe_error(exception),
-                        now=finished_at,
-                    )
-                    run = JobRun(
-                        job_id=updated.id,
-                        attempt=lease.attempt,
-                        status=updated.status,
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        error=updated.error,
-                    )
-                    await self._emit(
-                        "job.retrying"
-                        if updated.status is JobStatus.RETRYING
-                        else "job.dead_lettered",
-                        updated,
-                        attempt=lease.attempt,
-                    )
-                else:
-                    finished_at = datetime.now(UTC) if now is None else tick_at
-                    updated = await self._repository.complete(
-                        lease,
-                        result.output,
-                        now=finished_at,
-                    )
-                    run = JobRun(
-                        job_id=updated.id,
-                        attempt=lease.attempt,
-                        status=updated.status,
-                        started_at=started_at,
-                        finished_at=finished_at,
-                        output=result.output,
-                    )
-                    await self._emit("job.completed", updated, attempt=lease.attempt)
-                runs.append(run)
-                self._runs += 1
-            return tuple(runs)
+                    if lease is None:
+                        continue
+                    started_at = tick_at
+                    claimed = await self._repository.get(candidate.id)
+                    if claimed is None:
+                        continue
+                    await self._emit("job.started", claimed, attempt=lease.attempt)
+                    try:
+                        result = await self._capabilities.invoke(
+                            candidate.spec.capability,
+                            candidate.spec.arguments,
+                            context=candidate.spec.context,
+                            deadline=candidate.spec.deadline,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        finished_at = datetime.now(UTC) if now is None else tick_at
+                        updated = await self._repository.fail(
+                            lease,
+                            _safe_error(exception),
+                            now=finished_at,
+                        )
+                        run = JobRun(
+                            job_id=updated.id,
+                            attempt=lease.attempt,
+                            status=updated.status,
+                            started_at=started_at,
+                            finished_at=finished_at,
+                            error=updated.error,
+                        )
+                        await self._emit(
+                            "job.retrying"
+                            if updated.status is JobStatus.RETRYING
+                            else "job.dead_lettered",
+                            updated,
+                            attempt=lease.attempt,
+                        )
+                    else:
+                        finished_at = datetime.now(UTC) if now is None else tick_at
+                        updated = await self._repository.complete(
+                            lease,
+                            result.output,
+                            now=finished_at,
+                        )
+                        run = JobRun(
+                            job_id=updated.id,
+                            attempt=lease.attempt,
+                            status=updated.status,
+                            started_at=started_at,
+                            finished_at=finished_at,
+                            output=result.output,
+                        )
+                        await self._emit("job.completed", updated, attempt=lease.attempt)
+                    runs.append(run)
+                    self._runs += 1
+                return tuple(runs)
 
     async def snapshot(self) -> JobSchedulerSnapshot:
-        records = await self._repository.list_all()
-        counts = Counter(record.status for record in records)
-        return JobSchedulerSnapshot(
-            closed=self._closed,
-            jobs=len(records),
-            scheduled=counts[JobStatus.SCHEDULED],
-            running=counts[JobStatus.RUNNING],
-            retrying=counts[JobStatus.RETRYING],
-            succeeded=counts[JobStatus.SUCCEEDED],
-            cancelled=counts[JobStatus.CANCELLED],
-            dead_letter=counts[JobStatus.DEAD_LETTER],
-            runs=self._runs,
-        )
+        with self._operations.operation():
+            records = await self._repository.list_all()
+            counts = Counter(record.status for record in records)
+            return JobSchedulerSnapshot(
+                closed=self._closed,
+                jobs=len(records),
+                scheduled=counts[JobStatus.SCHEDULED],
+                running=counts[JobStatus.RUNNING],
+                retrying=counts[JobStatus.RETRYING],
+                succeeded=counts[JobStatus.SUCCEEDED],
+                cancelled=counts[JobStatus.CANCELLED],
+                dead_letter=counts[JobStatus.DEAD_LETTER],
+                runs=self._runs,
+            )
 
     async def close(self) -> None:
+        await self._operations.seal_and_drain()
         async with self._lock:
             if self._closed:
                 return
-            self._closed = True
+            self._closing = True
             await self._repository.close()
+            if not self._repository.closed:
+                raise JobSchedulerClosedError("job repository closure unconfirmed")
+            self._closed = True
 
     async def _emit(
         self,
@@ -219,8 +231,8 @@ class JobScheduler:
         )
 
     def _ensure_open(self) -> None:
-        if self._closed:
-            raise JobSchedulerClosedError("job scheduler is closed")
+        if self._closing or self._closed:
+            raise JobSchedulerClosedError("job scheduler is closing or closed")
 
 
 def _safe_error(exception: Exception) -> str:

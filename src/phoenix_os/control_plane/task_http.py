@@ -10,8 +10,21 @@ from http import HTTPStatus
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
-from phoenix_os.agent.contracts import AgentRunId
-from phoenix_os.agent.durable_contracts import CheckpointEnvelope
+from phoenix_os.agent.contracts import (
+    AgentMessage,
+    AgentMessageRole,
+    AgentRunId,
+    AgentRunRequest,
+    AgentRunResult,
+    AgentRunStatus,
+)
+from phoenix_os.agent.durable_authorization import AGENT_RESUME_ACTION
+from phoenix_os.agent.durable_contracts import (
+    CheckpointEnvelope,
+    CheckpointNextOperation,
+    DurableRunStatus,
+    ExecutionAttemptStatus,
+)
 from phoenix_os.agent.errors import (
     AgentAdministrationAccessDeniedError,
     AgentAuthorizationRejectedError,
@@ -35,6 +48,7 @@ from phoenix_os.control_plane.operator_configuration import (
 from phoenix_os.control_plane.task_authority_composition import (
     compose_durable_session_task_execution_authority,
 )
+from phoenix_os.control_plane.task_failure_reason import TaskFailureReason, task_failure_reason
 from phoenix_os.control_plane.task_policy_binding import (
     TaskExecutionPolicyBinding,
     TaskExecutionPolicyBindingError,
@@ -55,6 +69,10 @@ from phoenix_os.control_plane.task_resume_live_probes import (
     compose_server_owned_task_resume_live_probes,
 )
 from phoenix_os.control_plane.task_resume_preparation import TaskResumePreparationError
+from phoenix_os.control_plane.task_resume_refusal import (
+    TaskResumeRefusal,
+    TaskResumeRefusedError,
+)
 from phoenix_os.control_plane.task_runtime_bridge import (
     TaskExecutionAuthority,
     TaskRuntimeBridgeValidationError,
@@ -65,7 +83,11 @@ from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
     compose_server_owned_durable_integrated_task_resume_support,
 )
+from phoenix_os.integrated_agent.contracts import IntegratedTaskRequest
+from phoenix_os.integrated_agent.durable_context_resupply import is_unacted_model_proposal
+from phoenix_os.integrated_agent.durable_projection import decode_integrated_durable_projection
 from phoenix_os.integrated_agent.durable_run import integrated_durable_run_id
+from phoenix_os.integrated_agent.execution_guard import integrated_task_provenance
 from phoenix_os.policy import PolicyEngine
 
 TASK_CONTROL_PLANE_BASE_PATH = "/v1/control-plane/tasks"
@@ -96,6 +118,7 @@ class ControlPlaneTaskHttpAdministration(Protocol):
         profile_name: str,
         workspace_name: str,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskStatusSummary: ...
 
     async def status(
@@ -136,6 +159,8 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
         lease_owner_id: str,
         authority_freshness: AuthorityFreshnessValidator | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        final_output_sink: Callable[[str], None] | None = None,
+        failure_reason_sink: Callable[[TaskFailureReason], None] | None = None,
     ) -> None:
         if not isinstance(owner, ServerOwnedDurableIntegratedTaskRuntime):
             raise TypeError("owner must be ServerOwnedDurableIntegratedTaskRuntime")
@@ -160,11 +185,18 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
             raise ValueError("lease_owner_id must be a non-blank canonical string")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if final_output_sink is not None and not callable(final_output_sink):
+            raise TypeError("final_output_sink must be callable or None")
+        if failure_reason_sink is not None and not callable(failure_reason_sink):
+            raise TypeError("failure_reason_sink must be callable or None")
         self._owner = owner
         self._policy = policy
         self._lease_owner_id = lease_owner_id
         self._authority_freshness = authority_freshness
         self._clock = clock
+        # Local operator display only. HTTP compositions leave this unset.
+        self._final_output_sink = final_output_sink
+        self._failure_reason_sink = failure_reason_sink
 
     @property
     def owner(self) -> ServerOwnedDurableIntegratedTaskRuntime:
@@ -189,33 +221,51 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
         profile_name: str,
         workspace_name: str,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskStatusSummary:
         authority = self._authority(authentication)
         configuration, _operator_profile = self._configuration()
-        mapped = self._owner.request_mapper.map(
-            configuration,
-            profile_name=profile_name,
-            workspace_name=workspace_name,
-            task_text=task_text,
-        )
+        if require_read is None:
+            mapped = self._owner.request_mapper.map(
+                configuration,
+                profile_name=profile_name,
+                workspace_name=workspace_name,
+                task_text=task_text,
+            )
+        else:
+            mapped = self._owner.request_mapper.map(
+                configuration,
+                profile_name=profile_name,
+                workspace_name=workspace_name,
+                task_text=task_text,
+                require_read=require_read,
+            )
+            if mapped.required_read_intent is None:
+                raise TaskRuntimeBridgeValidationError()
+        if mapped.required_read_intent is not None:
+            # Authenticated intent is not a terminal read proof.
+            # No policy grant, runtime call or durable state may follow yet.
+            raise TaskRuntimeBridgeValidationError()
         targets = self._owner.derive_policy_targets(mapped)
         binding = await self._open_binding(authority, targets)
         try:
             if self._authority_freshness is None:
-                await self._owner.runtime.run(
+                result = await self._owner.runtime.run(
                     mapped.task,
                     mapped.run_request,
                     binding.context,
                 )
             else:
-                await self._owner.runtime.run(
+                result = await self._owner.runtime.run(
                     mapped.task,
                     mapped.run_request,
                     binding.context,
                     _authority_freshness=self._authority_freshness,
                 )
             checkpoint = await self._current_checkpoint(mapped.run_request.run_id)
-            return self._project(checkpoint)
+            summary = self._project(checkpoint)
+            self._deliver_final_output(result, summary)
+            return summary
         finally:
             await binding.close()
 
@@ -250,6 +300,86 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
         *,
         run_id: str,
         context_resupply: TaskResumeContextResupply,
+    ) -> TaskStatusSummary:
+        return await self._resume(
+            authentication,
+            run_id=run_id,
+            context_resupply=context_resupply,
+            restart_from_task=False,
+        )
+
+    async def resume_from_task_text(
+        self,
+        authentication: ControlPlaneDurableSessionAuthentication,
+        *,
+        run_id: str,
+        task_text: str,
+    ) -> TaskStatusSummary:
+        """Continue one stopped run from its exact task, typed again by the local operator.
+
+        The run keeps its identity, consumed budget, and original deadline. Nothing the model
+        read or proposed before the stop is replayed, so it has to read the files again and
+        every patch needs a new review.
+        """
+
+        if not isinstance(task_text, str):
+            raise TypeError("task_text must be a string")
+        if AGENT_RESUME_ACTION not in self._authority(authentication).context.permissions:
+            raise AgentAuthorizationRejectedError()
+        _, operator_profile = self._configuration()
+        checkpoint = await self._current_checkpoint(_agent_run_id(run_id))
+        projection = decode_integrated_durable_projection(checkpoint)
+        if projection is None or operator_profile.read_context_utf8:
+            raise TaskResumeRefusedError(TaskResumeRefusal.UNSUPPORTED)
+        now = self._now()
+        refusal = _resume_refusal(checkpoint, now=now)
+        if refusal is not None:
+            raise TaskResumeRefusedError(refusal)
+        lease = await self._owner.durable_stack.lease_manager.get_current(
+            checkpoint.durable_run_id, now=now
+        )
+        if lease is not None:
+            raise TaskResumeRefusedError(TaskResumeRefusal.STILL_HELD)
+        if projection.plan_revision is not None:
+            raise TaskResumeRefusedError(TaskResumeRefusal.UNSUPPORTED)
+
+        try:
+            task = IntegratedTaskRequest(task_id=projection.task_id, objective=task_text)
+        except (TypeError, ValueError, UnicodeError) as exception:
+            raise TaskResumeRefusedError(TaskResumeRefusal.DIFFERENT_TASK) from exception
+        if task.digest != projection.task_digest:
+            raise TaskResumeRefusedError(TaskResumeRefusal.DIFFERENT_TASK)
+
+        service_configuration = self._owner.request_mapper.service_configuration
+        budget = checkpoint.metadata.budget
+        return await self._resume(
+            authentication,
+            run_id=run_id,
+            context_resupply=TaskResumeContextResupply(
+                task=task,
+                request=AgentRunRequest(
+                    agent_id=service_configuration.agent_id,
+                    provider_id=service_configuration.provider_id,
+                    model_id=service_configuration.model_id,
+                    messages=(AgentMessage(AgentMessageRole.USER, task_text),),
+                    limits=service_configuration.limits,
+                    run_id=checkpoint.agent_run_id,
+                    created_at=budget.started_at,
+                    deadline=budget.deadline,
+                ),
+                provenance=integrated_task_provenance(task),
+                budget_usage=projection.budget_extension_usage,
+            ),
+            restart_from_task=True,
+        )
+
+    async def _resume(
+        self,
+        authentication: ControlPlaneDurableSessionAuthentication,
+        *,
+        run_id: str,
+        context_resupply: TaskResumeContextResupply,
+        restart_from_task: bool,
     ) -> TaskStatusSummary:
         if not isinstance(context_resupply, TaskResumeContextResupply):
             raise TypeError("context_resupply must be TaskResumeContextResupply")
@@ -294,7 +424,7 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
                 authority_freshness=self._authority_freshness,
             )
             try:
-                await execute_same_lease_durable_task_resume(
+                result = await execute_same_lease_durable_task_resume(
                     owner=self._owner,
                     support=support,
                     durable_run_id=integrated_durable_run_id(agent_run_id),
@@ -307,11 +437,14 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
                     plan=context_resupply.plan,
                     now=self._now(),
                     clock=self._clock,
+                    restart_from_task=restart_from_task,
                 )
             except (TaskResumePreparationError, TaskResumeActivationError) as exception:
                 raise AgentStateConflictError() from exception
             checkpoint = await self._current_checkpoint(agent_run_id)
-            return self._project(checkpoint)
+            summary = self._project(checkpoint)
+            self._deliver_final_output(result, summary)
+            return summary
         finally:
             await binding.close()
 
@@ -356,6 +489,23 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
             raise AgentStateConflictError()
         return checkpoint
 
+    def _deliver_final_output(self, result: AgentRunResult, summary: TaskStatusSummary) -> None:
+        """Hand the answer, or why there is none, to the local operator, never to durable state."""
+
+        if self._failure_reason_sink is not None and str(result.run_id) == summary.run_id:
+            reason = task_failure_reason(result)
+            if reason is not None:
+                self._failure_reason_sink(reason)
+        if self._final_output_sink is None:
+            return
+        if (
+            result.status is AgentRunStatus.COMPLETED
+            and result.final_output is not None
+            and summary.run_state == DurableRunStatus.COMPLETED.value
+            and str(result.run_id) == summary.run_id
+        ):
+            self._final_output_sink(result.final_output)
+
     def _project(self, checkpoint: CheckpointEnvelope) -> TaskStatusSummary:
         configuration, operator_profile = self._configuration()
         return project_authorized_durable_task_status(
@@ -373,6 +523,26 @@ class ServerOwnedControlPlaneTaskHttpAdministration:
         if value.tzinfo is None or value.utcoffset() is None:
             raise TaskRuntimeBridgeValidationError()
         return value
+
+
+def _resume_refusal(checkpoint: CheckpointEnvelope, *, now: datetime) -> TaskResumeRefusal | None:
+    """Explain why one stopped run cannot restart from its task, before changing anything."""
+
+    if checkpoint.status.terminal:
+        return TaskResumeRefusal.FINISHED
+    attempt = checkpoint.metadata.active_attempt
+    if checkpoint.status.indeterminate or (
+        attempt is not None
+        and attempt.status in {ExecutionAttemptStatus.STARTED, ExecutionAttemptStatus.INDETERMINATE}
+    ):
+        return TaskResumeRefusal.UNKNOWN_RESULT
+    if now >= min(checkpoint.metadata.budget.deadline, checkpoint.metadata.retention_deadline):
+        return TaskResumeRefusal.EXPIRED
+    if checkpoint.metadata.next_operation is CheckpointNextOperation.MODEL_TURN or (
+        is_unacted_model_proposal(checkpoint)
+    ):
+        return None
+    return TaskResumeRefusal.UNSUPPORTED
 
 
 def _agent_run_id(value: str) -> AgentRunId:
@@ -459,15 +629,26 @@ class ControlPlaneTaskHttpAdapter:
 
             if action == "run":
                 document = _json_object(body)
-                _require_fields(
-                    document,
-                    required={"profile_name", "workspace_name", "task_text"},
+                required = {"profile_name", "workspace_name", "task_text"}
+                if "require_read" in document:
+                    _require_fields(document, required=required | {"require_read"})
+                else:
+                    _require_fields(document, required=required)
+                options = (
+                    {"require_read": _canonical_reference(document, "require_read")}
+                    if "require_read" in document
+                    else {}
                 )
+                if options:
+                    # Deny at the transport boundary regardless of
+                    # which administration implementation is injected.
+                    raise TaskRuntimeBridgeValidationError()
                 summary = await self._administration.run(
                     authentication,
                     profile_name=_canonical_reference(document, "profile_name"),
                     workspace_name=_canonical_reference(document, "workspace_name"),
                     task_text=_task_text(document),
+                    **options,
                 )
                 response_status = HTTPStatus.CREATED
             elif action == "status":
@@ -593,6 +774,7 @@ def _summary_to_dict(summary: TaskStatusSummary) -> dict[str, object]:
         "provider_failure_category": summary.provider_failure_category,
         "durable_recovery_disposition": summary.durable_recovery_disposition,
         "terminal_category": summary.terminal_category,
+        "workspace_patch_leftover_name": summary.workspace_patch_leftover_name,
     }
 
 
