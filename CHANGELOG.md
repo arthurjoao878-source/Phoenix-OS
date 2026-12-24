@@ -1,11 +1,11 @@
 # Changelog
 
-## [0.39.0] - Unreleased
+## [0.39.0] - 2026-12-24
 
 ### Added
-- Prepared Phoenix OS 0.39.0 release-candidate metadata for RFC-0039 official config/doctor/task operation and controlled development-checkout workspace mutation.
+- Accepted RFC-0039 official config/doctor/task operation and controlled development-checkout workspace mutation.
 - Added bounded checkout list/read discovery, controlled `workspace.patch`, trusted diff review, exact approval binding, final commit revalidation, and content-free operator patch results through existing Phoenix authority boundaries.
-- Added the separately invoked official-wheel real-provider dogfood checklist required before RFC-0039 acceptance.
+- Added the separately invoked official-wheel real-provider dogfood checklist, completed by the operator before acceptance.
 - Added the opt-in `native_tool_calling` profile setting, which offers the reviewed list/read/patch tools through native Ollama tool calling and translates each answer back into the unchanged strict v1 model-turn envelope.
 - `phoenix task run` and `phoenix task resume` now show the completed model answer to the local operator on stderr, terminal-escaped and marked as untrusted; the stdout summary, `task status`, HTTP responses, and durable state remain content-free.
 - `workspace.list` and `workspace.read` now answer that a missing, protected, or not admitted target is unavailable, with the readable prefixes, so the model can correct a wrong path within the unchanged run limits. Policy denial, a changed checkout root, exhausted budgets, and `workspace.patch` failures still end the task. The output schemas changed, so runs left unfinished by an earlier build cannot be resumed.
@@ -50,7 +50,7 @@
 - Existing v0.38 provider-neutral behavior remains the default when new configuration is omitted, and package installation alone grants no provider, workspace, tool, or patch authority.
 - The network-egress release artifact gate is extended fail-closed to the exact supported v0.39.0 artifact names while future versions remain rejected.
 - Ordinary CI remains deterministic and network-free; real-provider dogfood stays separately invoked.
-- RFC-0039 remains Proposed. Candidate metadata does not authorize acceptance, commit, push, tag, or publication.
+- Acceptance of RFC-0039 does not authorize a tag or publication; both remain separately controlled operations.
 
 ## [0.38.0] - 2026-09-03
 

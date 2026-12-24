@@ -146,5 +146,5 @@ change the checkout, the configuration, or the database outside Phoenix.
 ## Review conclusion
 
 The invariant map is complete, and no known finding of this review allows an unreviewed or
-out-of-scope change. RFC-0039 remains Proposed until its release gate and official-wheel
-real-provider dogfood are complete and explicitly accepted.
+out-of-scope change. The later real-provider dogfood and the acceptance decision are recorded in the
+RFC-0039 checklist and specification.
