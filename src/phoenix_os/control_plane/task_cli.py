@@ -46,6 +46,9 @@ from phoenix_os.control_plane.task_runtime_bridge import (
     TaskRuntimeBridgeValidationError,
     TaskStatusSummary,
 )
+from phoenix_os.control_plane.workspace_path_spelling import (
+    differently_spelled_workspace_paths,
+)
 
 MAX_TASK_INPUT_BYTES = 65_536
 MAX_TASK_RUN_ID_LENGTH = 128
@@ -248,6 +251,7 @@ def run_task_command(arguments: argparse.Namespace) -> int:
                     for prefix in workspace.read_prefixes
                 ):
                     raise TaskCliError()
+            _warn_differently_spelled_paths(workspace)
             task_text = _read_task_input()
             bridge = _task_runtime_bridge()
             if require_read is None:
@@ -365,6 +369,23 @@ def run_task_command(arguments: argparse.Namespace) -> int:
         return 3
 
     raise RuntimeError("unreachable task command")
+
+
+def _warn_differently_spelled_paths(workspace: OperatorWorkspaceConfiguration) -> None:
+    """Say before the task is typed that a configured path cannot be used as written."""
+
+    for path in differently_spelled_workspace_paths(workspace):
+        if path.stored is None:
+            detail = (
+                "but its stored name has characters that Phoenix does not accept; "
+                "rename it on disk to use it"
+            )
+        else:
+            detail = f'but its stored name is "{path.stored}"; make both equal to use it'
+        print(
+            f'phoenix: warning: the configuration says "{path.configured}", {detail}',
+            file=sys.stderr,
+        )
 
 
 def _profile(

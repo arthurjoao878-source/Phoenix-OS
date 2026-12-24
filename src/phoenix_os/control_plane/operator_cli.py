@@ -19,6 +19,9 @@ from phoenix_os.control_plane.operator_configuration import (
     load_operator_configuration,
     project_operator_configuration,
 )
+from phoenix_os.control_plane.workspace_path_spelling import (
+    differently_spelled_workspace_paths,
+)
 from phoenix_os.inference.ollama import (
     OllamaModelAvailability,
     OllamaModelDiagnostic,
@@ -270,6 +273,8 @@ def _workspace_checks(configuration: OperatorConfiguration) -> list[dict[str, st
     checks: list[dict[str, str]] = []
     for workspace in configuration.workspaces:
         status, action = _diagnose_checkout_root(Path(workspace.root))
+        if status == "ready" and differently_spelled_workspace_paths(workspace):
+            status, action = "invalid", "match_configured_paths_to_stored_names"
         checks.append(
             {
                 "category": "workspace",
