@@ -1,6 +1,6 @@
 # RFC-0039: Usable Real-Task Operation and Controlled Workspace Mutation
 
-- Status: Proposed
+- Status: Accepted
 - Target release: Phoenix OS v0.39.0
 - Owners: Phoenix OS maintainers
 - Depends on: RFC-0005, RFC-0006, RFC-0009, RFC-0012, RFC-0020, RFC-0021, RFC-0026, RFC-0027, RFC-0028, RFC-0031, RFC-0033, RFC-0036, RFC-0037, and RFC-0038
@@ -1226,3 +1226,31 @@ show result and finite task status
 ```
 
 with **no task-specific helper script**.
+
+## Acceptance
+
+RFC-0039 is accepted for Phoenix OS v0.39.0 after the full repository quality gate, the RFC-0037 and
+RFC-0038 regression suites, the RFC-0039 deterministic and adversarial tests, the threat-model review,
+package build and rebuild validation, isolated offline installation, and the operator-observed
+real-provider dogfood checklist all passed.
+
+The accepted implementation preserves these claims:
+
+- `phoenix config`, `phoenix operator bootstrap`, `phoenix doctor`, and `phoenix task` are enough for a
+  normal task, with no custom composition helper;
+- the operator commands, provider discovery, task text, and model output add no authority;
+- checkout list, read, and patch stay within registered roots, trusted prefixes, exact permissions, and
+  finite budgets;
+- every patch is bound to a current-run read, a reviewed exact diff, and a final revalidation;
+- an uncertain patch or model call is never repeated by itself;
+- routine evidence stays content-free, and ordinary CI stays deterministic and network-free.
+
+Reviewed differences and limits:
+
+- The failure model suggests category names. Phoenix reports fixed content-free reasons for the same
+  outcomes, and most of them do not use those exact names.
+- Checkout patches are applied only on Windows. Other platforms fail closed before any effect.
+- Power loss during a patch was not reproduced. Process loss was.
+
+Tagging and publication remain separate explicitly authorized operations. Publication artifacts and
+checksums must be built from the finalized source, because the dogfood wheel predates this text.
