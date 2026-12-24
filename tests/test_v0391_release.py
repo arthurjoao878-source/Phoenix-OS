@@ -31,12 +31,18 @@ def test_v0391_package_and_docs_contract() -> None:
     assert "must match the stored name exactly" in changelog
 
 
-def test_v0391_release_notes_are_finalized_not_published() -> None:
+def test_v0391_release_notes_record_the_publication() -> None:
     release = _read(_RELEASE)
-    assert "**Release candidate finalized:** 2026-12-24" in release
-    assert "**Publication:** pending" in release
-    assert "**Released:**" not in release
-    assert "No publication artifact" in release
+    assert "**Released:** 2026-12-24" in release
+    assert "**Release candidate finalized:**" not in release
+    assert "**Publication:** pending" not in release
+    assert "annotated Git tag `v0.39.1`" in release
+    for digest in (
+        "85b6d3a4ad74a0cf21943ae322797ed9fd892bfc47a1963e46fc990e2d751c12",
+        "8c23b5d139c7191059a9cca4181365d1514464b5717d2b20c4d7864029198ca9",
+        "19d141996bd37fc61f104c8056992a3df9f00e73be2903dd47ae8db97f24a344",
+    ):
+        assert digest in release
     assert f"docs/migrations/{_MIGRATION.name}" in release
     for heading in (
         "## Security",
