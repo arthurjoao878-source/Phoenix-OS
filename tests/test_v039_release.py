@@ -53,13 +53,19 @@ def test_v039_package_and_docs_contract() -> None:
     assert "Ordinary CI remains deterministic and network-free" in changelog
 
 
-def test_v039_release_notes_are_finalized_not_published() -> None:
+def test_v039_release_notes_record_the_publication() -> None:
     release = _RELEASE.read_text(encoding="utf-8")
-    assert "**Release candidate finalized:** 2026-12-24" in release
-    assert "**Publication:** pending" in release
-    assert "**Released:**" not in release
+    assert "**Released:** 2026-12-24" in release
+    assert "**Release candidate finalized:**" not in release
+    assert "**Publication:** pending" not in release
     assert "Phoenix OS 0.39.0 accepts RFC-0039" in release
-    assert "No publication artifact" in release
+    assert "annotated Git tag `v0.39.0`" in release
+    for digest in (
+        "f7235f9da1eef8004eaffc5a6e37d950ae5c4ab6052fc910387da09885181e7c",
+        "63478d67c8936c3695ee369a283f03ef01593e18bb2260f0ed759ca12a3fbf7b",
+        "c5f361087e3920a11e49c202ddac903ca8dc0514ed32ca36caac07b5a4eda9e9",
+    ):
+        assert digest in release
     for heading in (
         "## Security",
         "## Compatibility and migration",

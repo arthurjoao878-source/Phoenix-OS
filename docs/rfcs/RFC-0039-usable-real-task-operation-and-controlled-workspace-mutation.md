@@ -1254,3 +1254,4 @@ Reviewed differences and limits:
 
 Tagging and publication remain separate explicitly authorized operations. Publication artifacts and
 checksums must be built from the finalized source, because the dogfood wheel predates this text.
+After explicit authorization, those operations completed on 2026-12-24 with annotated tag `v0.39.0`.
