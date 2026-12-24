@@ -27,7 +27,12 @@ _SHA256 = r"sha256:[0-9a-f]{64}"
 _RESOLVED_TOOL_RESOURCE = r"[a-z0-9](?:[a-z0-9._:/-]{0,1023})"
 _MEMORY_SCOPE = rf"agent-memory:{_ID}/scope:(?:run|agent|principal):{_SCOPE_ID}"
 _WORKSPACE_SCOPE = rf"agent-workspace:{_ID}/scope:(?:run|agent|principal):{_SCOPE_ID}"
-_CHECKOUT_SEGMENT = r"(?!(?:\.{1,2}|\.git|\.hg|\.svn)(?:/|$))[a-z0-9._-]{1,255}"
+# Uppercase, space and accented Latin letters appear as ":" plus two hex digits per UTF-8 byte.
+_CHECKOUT_CHARACTER = r"(?:[a-z0-9._-]|:20|:4[1-9a-f]|:5[0-9a]|:c3:(?!97|b7)[89ab][0-9a-f])"
+_CHECKOUT_RESERVED = (
+    r"(?:\.{1,2}|\.(?:g|:47)(?:i|:49)(?:t|:54)|\.(?:h|:48)(?:g|:47)|\.(?:s|:53)(?:v|:56)(?:n|:4e))"
+)
+_CHECKOUT_SEGMENT = rf"(?!{_CHECKOUT_RESERVED}(?:/|$)){_CHECKOUT_CHARACTER}{{1,255}}"
 _CHECKOUT_LOGICAL_PATH = rf"{_CHECKOUT_SEGMENT}(?:/{_CHECKOUT_SEGMENT})*"
 _DEVELOPMENT_CHECKOUT_PATH = rf"development-checkout:{_UUID}/path:{_CHECKOUT_LOGICAL_PATH}"
 _HOST_ROOT = rf"host-automation:host:{_ID}"

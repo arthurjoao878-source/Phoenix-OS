@@ -45,6 +45,7 @@ from test_rfc0039_patch_runtime_end_to_end_effect import (
     _FakeSecurityBackend,
 )
 
+_FILE = "src/example.py"
 _SOURCE = "def fixture():\n    return 41\n"
 _TARGET = "def fixture():\n    return 7\n"
 _CREDENTIAL = "synthetic-operator-credential-for-one-disposable-test-0123456789"
@@ -92,8 +93,10 @@ def _config(
     tmp_path: Path, *, patch: bool, native: str | None = "true", utf8: bool = False
 ) -> Path:
     root = tmp_path / "project"
-    (root / "src").mkdir(parents=True)
-    (root / "src/example.py").write_bytes(_SOURCE.encode())
+    source = root / _FILE
+    source.parent.mkdir(parents=True)
+    source.write_bytes(_SOURCE.encode())
+    prefixes = json.dumps([_FILE.split("/")[0]], ensure_ascii=False)
     path = tmp_path / "phoenix.toml"
     path.write_text(
         f"""schema_version = 1
@@ -108,8 +111,8 @@ expected_digest = "{"a" * 64}"
 [workspaces.project]
 kind = "development-checkout"
 root = "{root.as_posix()}"
-read_prefixes = ["src"]
-patch_prefixes = {'["src"]' if patch else "[]"}
+read_prefixes = {prefixes}
+patch_prefixes = {prefixes if patch else "[]"}
 [profiles.development]
 model = "dev"
 workspace = "project"
@@ -162,21 +165,21 @@ def _run(
 def _patching_model(messages: list[dict[str, Any]]) -> dict[str, Any]:
     last = messages[-1]
     if last["role"] == "user":
-        return _call("workspace_read", logical_path="src/example.py")
+        return _call("workspace_read", logical_path=_FILE)
     if last["tool_name"] == "workspace_read":
         assert last["content"] == _SOURCE
         return _call(
             "workspace_patch",
-            logical_path="src/example.py",
+            logical_path=_FILE,
             old_text="return 41",
             new_text="return 7",
         )
-    assert json.loads(last["content"]) == {"logical_path": "src/example.py", "status": "applied"}
+    assert json.loads(last["content"]) == {"logical_path": _FILE, "status": "applied"}
     return {"content": "Pronto."}
 
 
 def _source(tmp_path: Path) -> str:
-    return (tmp_path / "project/src/example.py").read_bytes().decode()
+    return (tmp_path / "project" / _FILE).read_bytes().decode()
 
 
 def test_read_only_task_reads_then_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -193,6 +196,23 @@ def test_read_only_task_reads_then_answers(tmp_path: Path, monkeypatch: pytest.M
     ]
     assert seen[1]["messages"][-1]["content"] == _SOURCE
     assert _source(tmp_path) == _SOURCE
+
+
+def test_configured_folders_may_be_in_any_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def config(path: Path, **options: Any) -> Path:
+        written = original(path, **options)
+        text = written.read_text(encoding="utf-8")
+        assert text.count('["src"]') == 2
+        written.write_text(text.replace('["src"]', '["tests", "src"]'), encoding="utf-8")
+        return written
+
+    original = _config
+    monkeypatch.setitem(globals(), "_config", config)
+    status, _ = _run(tmp_path, monkeypatch, _patching_model, patch=True, answers="PREPARE\nAPPLY\n")
+    assert status == "completed"
+    assert _source(tmp_path) == _TARGET
 
 
 def test_approved_patch_is_applied_and_the_task_completes(

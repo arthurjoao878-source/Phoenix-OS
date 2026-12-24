@@ -11,7 +11,11 @@ from phoenix_os.agent.checkout_agent_tools import (
     CheckoutToolAdapter,
 )
 from phoenix_os.agent.checkout_patch_agent_tool import CHECKOUT_PATCH_TOOL_ID
-from phoenix_os.agent.checkout_workspace import checkout_path_resource, checkout_prefix_resource
+from phoenix_os.agent.checkout_workspace import (
+    checkout_logical_path_from_resource,
+    checkout_path_resource,
+    checkout_prefix_resource,
+)
 from phoenix_os.agent.contracts import AgentRunId, AgentRunRequest
 from phoenix_os.agent.durable_cancellation import durable_cancellation_requested
 from phoenix_os.agent.durable_contracts import (
@@ -235,8 +239,6 @@ class _ServerOwnedTaskResumeLiveProbeOwner:
         if not atom.source_binding.startswith(prefix_marker):
             return False
 
-        prefix = atom.source_binding[len(prefix_marker) :]
-
         limit = _canonical_int(bindings["list-limit"], minimum=1)
 
         if (
@@ -249,6 +251,7 @@ class _ServerOwnedTaskResumeLiveProbeOwner:
             return False
 
         try:
+            prefix = checkout_logical_path_from_resource(atom.source_binding[len(prefix_marker) :])
             if checkout_prefix_resource(registration, prefix) != atom.source_binding:
                 return False
 
@@ -281,8 +284,6 @@ class _ServerOwnedTaskResumeLiveProbeOwner:
         if not atom.source_binding.startswith(path_marker):
             return False
 
-        logical_path = atom.source_binding[len(path_marker) :]
-
         byte_length = _canonical_int(bindings["byte-length"], minimum=0)
 
         if (
@@ -296,6 +297,9 @@ class _ServerOwnedTaskResumeLiveProbeOwner:
             return False
 
         try:
+            logical_path = checkout_logical_path_from_resource(
+                atom.source_binding[len(path_marker) :]
+            )
             if checkout_path_resource(registration, logical_path) != atom.source_binding:
                 return False
 

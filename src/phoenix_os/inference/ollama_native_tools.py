@@ -49,12 +49,13 @@ _INSTRUCTIONS = (
 
 _HIDDEN = (
     "This folder also has entries that cannot be shown or read here, for example names with "
-    "uppercase letters, spaces or accents, links, and protected files. Say so if the answer may "
-    "be in one of them. Do not say that the folder is empty."
+    "unsupported characters, links, and protected files. Say so if the answer may be in one of "
+    "them. Do not say that the folder is empty."
 )
 _UNAVAILABLE = (
-    "This path does not exist or cannot be used. Paths are lowercase and start with a readable "
-    "folder. The readable folders have not been searched yet by this call."
+    "This path does not exist or cannot be used. Uppercase letters, spaces and accents must match "
+    "the stored name exactly, and paths start with a readable folder. The readable folders have "
+    "not been searched yet by this call."
 )
 _READ_AGAIN = (
     "You had already read this file and it is still the same: no change was made. An old_text is "
