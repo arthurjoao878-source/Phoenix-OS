@@ -1,7 +1,7 @@
 # Phoenix OS
 
 Phoenix OS is an experimental orchestration foundation for Python 3.12+ with an optional local administrative dashboard.
-Version `0.39.0` implements thirty-nine accepted specifications:
+Version `0.39.1` implements thirty-nine accepted specifications:
 
 - **RFC-0001 — Phoenix Kernel:** asynchronous request lifecycle, routing, authorization,
   confirmation, cancellation, deadlines, safe errors, and lifecycle events.
@@ -490,6 +490,7 @@ steps with exit code 0 and left no Notepad process running after the graceful cl
 
 ## Release notes
 
+- [Phoenix OS 0.39.1](docs/releases/v0.39.1.md)
 - [Phoenix OS 0.39.0](docs/releases/v0.39.0.md)
 - [Phoenix OS 0.38.0](docs/releases/v0.38.0.md)
 - [Phoenix OS 0.37.0](docs/releases/v0.37.0.md)
@@ -687,7 +688,12 @@ authority boundaries:
 - [Review the RFC-0039 threat model and invariants](docs/security/RFC-0039-usable-real-task-operation-threat-model-review.md)
 
 The [real-provider dogfood checklist](docs/rfcs/RFC-0039-real-provider-dogfood-checklist.md) records the
-operator evidence for this version. Ordinary CI remains deterministic and network-free.
+operator evidence for 0.39.0. Ordinary CI remains deterministic and network-free.
+
+Phoenix OS 0.39.1 accepts configured folders in any order and reads names with uppercase letters,
+spaces, and accents. Names must match the ones stored on disk exactly:
+
+- [Migrate v0.39.0 deployments to v0.39.1 checkout names and prefix order](docs/migrations/v0.39.0-to-v0.39.1-checkout-names-and-prefix-order.md)
 
 ## Architecture decisions
 

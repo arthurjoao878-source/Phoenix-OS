@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.39.1] - 2026-12-24
+
+### Added
+- `workspace.list`, `workspace.read`, and `workspace.patch` accept checkout names with uppercase letters, spaces, and accented Latin letters, such as `README.md`. In the protected resource, each of these characters is written as `:` and two hexadecimal digits per UTF-8 byte. Paths that were already valid keep the same resource.
+
+### Changed
+- A checkout path or configured prefix must match the stored name exactly. Before, Windows also accepted another letter case, so one file could be reached through more than one path. A configuration that says `src` for a folder named `Src` must be corrected.
+
+### Fixed
+- `read_prefixes` and `patch_prefixes` may be written in any order. In 0.39.0, a list that was not in sorted order ended every task with a configuration error before it began.
+
+### Security
+- Version-control metadata, Windows device names, and leftovers of interrupted patches are refused in any letter case. Names with a space at either end, invisible characters, decomposed accents, or letters from other scripts are refused.
+
+### Compatibility
+- No configuration field, database schema, or command changed. The network-egress release artifact gate accepts the exact v0.39.1 artifact names; future versions remain rejected.
+
 ## [0.39.0] - 2026-12-24
 
 ### Added

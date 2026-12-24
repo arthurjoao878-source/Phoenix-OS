@@ -48,6 +48,7 @@ path outside the checkout, or approve a change.
   - `tests/test_rfc0039_task_policy_binding.py::test_checkout_projection_requires_explicit_list_read_and_patch_permissions`
 - Invariant 13: The model sees logical paths, never ambient host-path authority.
   - `tests/test_rfc0039_checkout_workspace.py::test_registration_is_content_free_and_resources_use_only_logical_identity`
+  - `tests/test_checkout_logical_names.py::test_other_spelling_of_a_stored_name_is_unavailable`
 - Invariant 14: `workspace.patch` requires fresh exact authority.
   - `tests/test_rfc0039_checkout_patch_agent_tool.py::test_patch_adapter_generic_contextual_invoke_fails_closed_without_effect`
 - Invariant 15: Artifact writes keep `workspace.write`; checkout mutation uses only `workspace.patch`.
@@ -77,6 +78,7 @@ path outside the checkout, or approve a change.
   - `tests/test_rfc0039_checkout_patch_security.py::test_security_metadata_observer_rejects_ads_reparse_and_non_regular_file`
 - Invariant 24: VCS metadata and active Phoenix authority/runtime state are never patch targets.
   - `tests/test_rfc0039_checkout_workspace.py::test_native_protected_exact_path_and_root_fail_closed`
+  - `tests/test_checkout_logical_names.py::test_protected_file_stays_protected_under_every_spelling`
   - `tests/test_rfc0039_checkout_workspace.py::test_files_beside_a_protected_database_are_protected`
   - `tests/test_rfc0039_running_installation_protection.py::test_checkout_that_contains_the_running_phoenix_is_refused`
 - Invariant 25: Patch writes are atomic and metadata-preserving, or fail closed.
@@ -126,6 +128,21 @@ After each run, the durable database held neither the task text nor file, patch,
    enforcing its own limits. Trusted review was still required. Both folders are now protected.
 2. The files that SQLite keeps beside the durable database (`-wal`, `-shm`, and `-journal`) were not
    protected by name. They now share the protection of the database.
+
+## Version 0.39.1 addendum
+
+Version 0.39.1 admits checkout names with uppercase letters, spaces, and accented Latin letters.
+Policy lowercases resources and treats `*`, `?`, and `[` as patterns, so admitting these names
+unchanged would have let two different paths share one permission. The review added:
+
+- one reversible resource for each path, unchanged for the names that were already valid;
+- a comparison with the name stored on disk before every list, read, and patch, so another letter
+  case of the same file is refused;
+- refusal, in any letter case, of version-control metadata, Windows device names, and leftovers of
+  interrupted patches.
+
+The evidence is in `tests/test_checkout_logical_names.py`. Each of these protections was removed in
+turn, and at least one test failed each time.
 
 ## Open points
 

@@ -160,6 +160,8 @@ def _bridge(
 def _fixture(
     tmp_path: Path,
     store: _Store,
+    prefix: str = "src",
+    name: str = "readme.txt",
 ) -> tuple[
     ServerOwnedDurableIntegratedTaskRuntime,
     RegisteredDevelopmentCheckoutAdapter,
@@ -170,9 +172,9 @@ def _fixture(
 
     root = tmp_path / "checkout"
 
-    (root / "src").mkdir(parents=True)
+    (root / prefix).mkdir(parents=True)
 
-    target = root / "src" / "readme.txt"
+    target = root / prefix / name
 
     target.write_bytes(b"hello\n")
 
@@ -181,7 +183,7 @@ def _fixture(
         workspace_name="rfc0039-development",
         generation=7,
         root=root,
-        read_prefixes=("src",),
+        read_prefixes=(prefix,),
     )
 
     profile = _profile(checkout)
@@ -311,14 +313,17 @@ async def test_cancellation_probe_reads_exact_durable_run_and_fails_closed(
     ]
 
 
+@pytest.mark.parametrize(
+    ("prefix", "name"), [("src", "readme.txt"), ("Meus Códigos", "Leia Já.txt")]
+)
 @pytest.mark.asyncio
 async def test_context_probe_revalidates_internal_and_checkout_currentness(
-    tmp_path: Path,
+    tmp_path: Path, prefix: str, name: str
 ) -> None:
 
     store = _Store()
 
-    owner, checkout, target, task, request = _fixture(tmp_path, store)
+    owner, checkout, target, task, request = _fixture(tmp_path, store, prefix, name)
 
     probes = compose_server_owned_task_resume_live_probes(
         owner,
@@ -328,7 +333,7 @@ async def test_context_probe_revalidates_internal_and_checkout_currentness(
 
     registration = checkout.registration
 
-    listed = await checkout.list("src", max_entries=8)
+    listed = await checkout.list(prefix, max_entries=8)
 
     listing_output = freeze_agent_json_object(
         {
@@ -350,11 +355,11 @@ async def test_context_probe_revalidates_internal_and_checkout_currentness(
         "sha256:" + hashlib.sha256(canonical_agent_json_bytes(listing_output)).hexdigest()
     )
 
-    snapshot = (await checkout.read("src/readme.txt", run_id=_RUN_ID)).snapshot
+    snapshot = (await checkout.read(f"{prefix}/{name}", run_id=_RUN_ID)).snapshot
 
     list_atom = IntegratedDataProvenanceAtom(
         source_kind=IntegratedDataSourceKind.WORKSPACE,
-        source_binding=checkout_prefix_resource(registration, "src"),
+        source_binding=checkout_prefix_resource(registration, prefix),
         freshness_bindings=(
             f"tool-call:{_CALL_ID}",
             f"registration-generation:{registration.generation}",
@@ -367,7 +372,7 @@ async def test_context_probe_revalidates_internal_and_checkout_currentness(
 
     read_atom = IntegratedDataProvenanceAtom(
         source_kind=IntegratedDataSourceKind.WORKSPACE,
-        source_binding=checkout_path_resource(registration, "src/readme.txt"),
+        source_binding=checkout_path_resource(registration, f"{prefix}/{name}"),
         freshness_bindings=(
             f"tool-call:{_CALL_ID}",
             f"registration-generation:{registration.generation}",

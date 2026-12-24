@@ -155,9 +155,10 @@ class ServerOwnedDurableIntegratedTaskRuntime:
         checkout_registration = list_registration.adapter.registration
         if read_registration.adapter.registration is not checkout_registration:
             raise IntegratedAgentConfigurationError()
-        if tuple(checkout_registration.read_prefixes) != tuple(workspace.read_prefixes):
+        # The registration keeps its prefixes sorted; the operator may write them in any order.
+        if checkout_registration.read_prefixes != tuple(sorted(workspace.read_prefixes)):
             raise IntegratedAgentConfigurationError()
-        if tuple(checkout_registration.patch_prefixes) != tuple(workspace.patch_prefixes):
+        if checkout_registration.patch_prefixes != tuple(sorted(workspace.patch_prefixes)):
             raise IntegratedAgentConfigurationError()
 
         tools = tuple(

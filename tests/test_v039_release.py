@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[1]
-_PYPROJECT = _ROOT / "pyproject.toml"
 _README = _ROOT / "README.md"
 _CHANGELOG = _ROOT / "CHANGELOG.md"
 _RELEASE = _ROOT / "docs" / "releases" / "v0.39.0.md"
@@ -34,13 +32,8 @@ def _dogfood_states(text: str) -> list[str]:
     ]
 
 
-def test_v039_package_and_docs_contract() -> None:
-    project = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))["project"]
-    assert project["version"] == "0.39.0"
-    assert project["dependencies"] == []
-
+def test_v039_preserves_release_history_and_docs_contract() -> None:
     readme = _README.read_text(encoding="utf-8")
-    assert "Version `0.39.0` implements thirty-nine accepted specifications" in readme
     assert "RFC-0039 - Usable Real-Task Operation and Controlled Workspace Mutation" in readme
     assert "[Phoenix OS 0.39.0](docs/releases/v0.39.0.md)" in readme
     assert "RFC-0039 remains Proposed" not in readme

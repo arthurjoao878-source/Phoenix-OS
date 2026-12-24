@@ -109,7 +109,7 @@ def test_registration_patch_prefixes_are_canonical_and_within_read_prefixes(
     with pytest.raises(ValueError, match="patch_prefixes must be within read_prefixes"):
         _adapter(root, patch_prefixes=("private",))
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="patch_prefixes must be within read_prefixes"):
         _adapter(root, patch_prefixes=("Src",))
 
 
@@ -124,9 +124,7 @@ def test_checkout_logical_resource_grammar_is_policy_safe(tmp_path: Path) -> Non
     assert PolicyRequest(action="workspace.read", resource=path_resource).resource == path_resource
 
     for invalid in (
-        "Src/example.py",
         "src/Ãrvore.py",
-        "src/name with space.py",
         "src/con.txt",
         "src/nul.txt",
         "src/file.",

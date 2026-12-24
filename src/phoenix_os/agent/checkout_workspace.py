@@ -29,7 +29,14 @@ MAX_CHECKOUT_LOGICAL_PATH_BYTES: Final = 4_096
 MAX_CHECKOUT_LOGICAL_SEGMENT_BYTES: Final = 255
 
 _WORKSPACE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_PORTABLE_LOGICAL_SEGMENT = re.compile(r"^[a-z0-9._-]+$")
+# Latin letters only: look-alike letters from other scripts could mislead the operator's review.
+# Every admitted accented letter is one precomposed character, so a name has a single spelling.
+_PORTABLE_LOGICAL_SEGMENT = re.compile(r"^[A-Za-z0-9._ \u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff-]+$")
+# Policy lowercases resources, so other characters are written as ":" and two hex digits per byte.
+# ":" is never valid in a logical path, which keeps one resource for exactly one path.
+_RESOURCE_LITERAL_RUN = re.compile(r"[^a-z0-9._/-]+")
+_RESOURCE_ESCAPE_RUN = re.compile(r"(?::[0-9a-f]{2})+")
+_MAX_ESCAPED_RESOURCE_PATH_CHARS: Final = 896
 _RESERVED_COMPONENTS = frozenset({".git", ".hg", ".svn"})
 _PATCH_TEMP_NAME = re.compile(r"^\.phoenix-patch-[0-9a-f]{32}\.tmp$")
 # SQLite keeps live state in these files beside a protected database.
@@ -232,7 +239,8 @@ def checkout_prefix_resource(
 
     _require_registration(registration)
     canonical = _canonical_logical_path(prefix, label="checkout list prefix")
-    return f"development-checkout:{registration.workspace_id}/prefix:{canonical}"
+    escaped = _escape_resource_path(canonical)
+    return f"development-checkout:{registration.workspace_id}/prefix:{escaped}"
 
 
 def checkout_path_resource(
@@ -243,7 +251,23 @@ def checkout_path_resource(
 
     _require_registration(registration)
     canonical = _canonical_logical_path(logical_path, label="checkout file path")
-    return f"development-checkout:{registration.workspace_id}/path:{canonical}"
+    return (
+        f"development-checkout:{registration.workspace_id}/path:{_escape_resource_path(canonical)}"
+    )
+
+
+def checkout_logical_path_from_resource(escaped: str) -> str:
+    """Recover the logical path written after ``path:`` or ``prefix:``, or fail closed."""
+
+    if not isinstance(escaped, str):
+        raise TypeError("escaped checkout path must be a string")
+    logical_path = _RESOURCE_ESCAPE_RUN.sub(
+        lambda match: bytes.fromhex(match.group().replace(":", "")).decode("utf-8"), escaped
+    )
+    canonical = _canonical_logical_path(logical_path, label="checkout resource path")
+    if _escape_resource_path(canonical) != escaped:
+        raise ValueError("checkout resource path is not canonical")
+    return canonical
 
 
 class RegisteredDevelopmentCheckoutAdapter:
@@ -475,7 +499,9 @@ class RegisteredDevelopmentCheckoutAdapter:
             target = self._confined_target(canonical)
             self._require_not_native_protected(target)
             self._require_safe_parent_chain(target.parent)
-            return target, require_kind(target)
+            info = require_kind(target)
+            self._require_stored_names(canonical)
+            return target, info
         except AgentCodecError as exception:
             # A missing or replaced root is a checkout failure, never a missing target.
             self._require_current_root()
@@ -505,6 +531,7 @@ class RegisteredDevelopmentCheckoutAdapter:
         self._require_not_native_protected(target)
         self._require_safe_parent_chain(target.parent)
         _require_safe_regular_file(target)
+        self._require_stored_names(canonical)
         self._require_current_root()
         return target
 
@@ -529,6 +556,23 @@ class RegisteredDevelopmentCheckoutAdapter:
         for segment in relative.parts:
             current = current / segment
             _require_safe_directory(current)
+
+    def _require_stored_names(self, logical_path: str) -> None:
+        """Refuse a spelling that only a case-insensitive filesystem would accept.
+
+        Otherwise one file would answer to several logical paths and several resources.
+        """
+
+        current = self._root
+        for segment in logical_path.split("/"):
+            try:
+                with os.scandir(current) as scan:
+                    stored = any(entry.name == segment for entry in scan)
+            except OSError as exception:
+                raise AgentCodecError("checkout directory is unavailable") from exception
+            if not stored:
+                raise AgentCodecError("checkout target name differs from the stored name")
+            current = current / segment
 
     def _require_not_native_protected(self, target: Path) -> None:
         normalized = _norm_native(str(target))
@@ -672,20 +716,23 @@ def _require_digest(value: str, *, label: str) -> None:
 def _canonical_segment(value: str) -> str:
     if not isinstance(value, str):
         raise TypeError("logical path segment must be a string")
+    folded = value.lower()
     if (
         not value
         or value in {".", ".."}
         or _PORTABLE_LOGICAL_SEGMENT.fullmatch(value) is None
+        # Windows drops a trailing dot or space, so the name would reach another file.
         or value.endswith(".")
-        or value in _RESERVED_COMPONENTS
+        or value != value.strip(" ")
+        or folded in _RESERVED_COMPONENTS
         # A file left by an interrupted patch is evidence for the operator, not project content.
-        or _PATCH_TEMP_NAME.fullmatch(value) is not None
+        or _PATCH_TEMP_NAME.fullmatch(folded) is not None
     ):
         raise ValueError("logical path segment is not portable and policy-safe")
-    stem = value.split(".", 1)[0]
+    stem = folded.split(".", 1)[0].rstrip(" ")
     if stem in _WINDOWS_RESERVED_STEMS:
         raise ValueError("logical path segment uses a reserved device name")
-    if len(value.encode("ascii")) > MAX_CHECKOUT_LOGICAL_SEGMENT_BYTES:
+    if len(value.encode("utf-8")) > MAX_CHECKOUT_LOGICAL_SEGMENT_BYTES:
         raise ValueError("logical path segment exceeds bound")
     return value
 
@@ -703,7 +750,17 @@ def _canonical_logical_path(value: str, *, label: str) -> str:
     canonical = "/".join(_canonical_segment(segment) for segment in segments)
     if canonical != value:
         raise ValueError(f"{label} is not canonical")
+    escaped = _escape_resource_path(canonical)
+    if escaped != canonical and len(escaped) > _MAX_ESCAPED_RESOURCE_PATH_CHARS:
+        raise ValueError(f"{label} exceeds bound")
     return canonical
+
+
+def _escape_resource_path(logical_path: str) -> str:
+    return _RESOURCE_LITERAL_RUN.sub(
+        lambda match: "".join(f":{byte:02x}" for byte in match.group().encode("utf-8")),
+        logical_path,
+    )
 
 
 def canonical_checkout_logical_path(value: str) -> str:
