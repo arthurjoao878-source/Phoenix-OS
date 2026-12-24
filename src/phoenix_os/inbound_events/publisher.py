@@ -7,8 +7,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from functools import partial
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -37,6 +39,7 @@ from phoenix_os.inbound_events.errors import (
     InboundPublisherStateError,
 )
 from phoenix_os.observability import MetricKind, ObservabilityHub, Severity
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 DEFAULT_INBOUND_PUBLICATION_BATCH_SIZE = 50
 DEFAULT_INBOUND_PUBLISHER_CONCURRENCY = 16
@@ -284,6 +287,7 @@ class InboundEventPublisher:
         self._lane = asyncio.Semaphore(resolved_config.global_concurrency)
         self._counter_lock = asyncio.Lock()
         self._closed = False
+        self._operations = ServiceOperationDrain(InboundPublisherClosedError)
         self._batches = 0
         self._considered = 0
         self._claimed = 0
@@ -309,70 +313,76 @@ class InboundEventPublisher:
     async def publish_due(self, *, limit: int | None = None) -> InboundPublicationBatch:
         """Publish one bounded deterministic batch of due accepted events."""
 
-        self._ensure_open()
-        resolved_limit = self._config.batch_size if limit is None else limit
-        if type(resolved_limit) is not int:
-            raise TypeError("inbound publication limit must be an integer")
-        if not 1 <= resolved_limit <= MAX_INBOUND_PAGE_SIZE:
-            raise ValueError("inbound publication limit is outside supported bounds")
-        due = await self._due_events(self._now(), resolved_limit)
-        if not due:
+        with self._operations.operation():
+            self._ensure_open()
+            resolved_limit = self._config.batch_size if limit is None else limit
+            if type(resolved_limit) is not int:
+                raise TypeError("inbound publication limit must be an integer")
+            if not 1 <= resolved_limit <= MAX_INBOUND_PAGE_SIZE:
+                raise ValueError("inbound publication limit is outside supported bounds")
+            due = await self._due_events(self._now(), resolved_limit)
+            if not due:
+                await self._increment(batches=1)
+                return InboundPublicationBatch(())
+            results = await self._operations.batch(partial(self.publish, item.id) for item in due)
             await self._increment(batches=1)
-            return InboundPublicationBatch(())
-        results = await asyncio.gather(*(self.publish(item.id) for item in due))
-        await self._increment(batches=1)
-        return InboundPublicationBatch(tuple(results))
+            return InboundPublicationBatch(tuple(results))
 
     async def publish(self, accepted_event_id: UUID) -> InboundPublicationResult:
         """Attempt one due accepted event under bounded concurrency."""
 
-        self._ensure_open()
-        if not isinstance(accepted_event_id, UUID):
-            raise TypeError("inbound accepted event id must be UUID")
-        await self._increment(considered=1)
-        current = await self._events.get(accepted_event_id)
-        if current is None:
-            raise InboundEventNotFoundError("inbound accepted event was not found")
-        if not _is_due(current, self._now()):
-            return await self._skipped_result(current)
-        if self._lane.locked():
-            await self._increment(saturation_events=1)
-        async with self._lane:
-            await self._increment(active=1)
-            try:
-                return await self._publish_claimed(accepted_event_id)
-            finally:
-                await self._increment(active=-1)
+        with self._operations.operation():
+            self._ensure_open()
+            if not isinstance(accepted_event_id, UUID):
+                raise TypeError("inbound accepted event id must be UUID")
+            await self._increment(considered=1)
+            current = await self._events.get(accepted_event_id)
+            if current is None:
+                raise InboundEventNotFoundError("inbound accepted event was not found")
+            if not _is_due(current, self._now()):
+                return await self._skipped_result(current)
+            if self._lane.locked():
+                await self._increment(saturation_events=1)
+            async with self._lane:
+                await self._increment(active=1)
+                try:
+                    return await self._publish_claimed(accepted_event_id)
+                finally:
+                    await self._increment(active=-1)
 
     async def snapshot(self) -> InboundPublisherSnapshot:
-        repository = await self._events.snapshot()
-        async with self._counter_lock:
-            return InboundPublisherSnapshot(
-                closed=self._closed,
-                batches=self._batches,
-                considered=self._considered,
-                claimed=self._claimed,
-                published=self._published,
-                retrying=self._retrying,
-                dead_letter=self._dead_letter,
-                discarded=self._discarded,
-                conflicts=self._conflicts,
-                skipped=self._skipped,
-                source_missing=self._source_missing,
-                bus_failures=self._bus_failures,
-                handler_failures=self._handler_failures,
-                publisher_failures=self._publisher_failures,
-                saturation_events=self._saturation_events,
-                audit_failures=self._audit_failures,
-                observation_failures=self._observation_failures,
-                active=self._active,
-                global_limit=self._config.global_concurrency,
-                pending_events=repository.pending,
-                retrying_events=repository.retrying,
-                publishing_events=repository.publishing,
-            )
+        with self._operations.operation():
+            repository = await self._events.snapshot()
+            async with self._counter_lock:
+                return InboundPublisherSnapshot(
+                    closed=self._closed,
+                    batches=self._batches,
+                    considered=self._considered,
+                    claimed=self._claimed,
+                    published=self._published,
+                    retrying=self._retrying,
+                    dead_letter=self._dead_letter,
+                    discarded=self._discarded,
+                    conflicts=self._conflicts,
+                    skipped=self._skipped,
+                    source_missing=self._source_missing,
+                    bus_failures=self._bus_failures,
+                    handler_failures=self._handler_failures,
+                    publisher_failures=self._publisher_failures,
+                    saturation_events=self._saturation_events,
+                    audit_failures=self._audit_failures,
+                    observation_failures=self._observation_failures,
+                    active=self._active,
+                    global_limit=self._config.global_concurrency,
+                    pending_events=repository.pending,
+                    retrying_events=repository.retrying,
+                    publishing_events=repository.publishing,
+                )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._counter_lock:
             self._closed = True
 
@@ -849,6 +859,9 @@ class InboundPublisherWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._tick_operations = ServiceOperationDrain(InboundPublisherStateError)
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
 
     @property
     def state(self) -> InboundPublisherRuntimeState:
@@ -869,26 +882,83 @@ class InboundPublisherWorker:
                 name="phoenix-inbound-event-publisher",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations,)
+
+    def request_worker_drain(self) -> None:
+        """Seal tick admission without closing dependencies."""
+        if self.state is InboundPublisherRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundPublisherStateError("cannot drain worker from an owned operation")
+        if self._state is InboundPublisherRuntimeState.STOPPED:
+            return
+        self._state = InboundPublisherRuntimeState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        """Wait for the owned loop and admitted tick, preserving both on cancellation."""
+        if self.state is InboundPublisherRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundPublisherStateError("cannot wait for own worker drain")
+        if self._state is InboundPublisherRuntimeState.STOPPED:
+            return
+        if self._state is not InboundPublisherRuntimeState.STOPPING:
+            raise InboundPublisherStateError("worker drain must be requested first")
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "worker loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "worker loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object = None) -> None:
         del context
-        async with self._state_lock:
-            if self._state is InboundPublisherRuntimeState.STOPPED:
-                return
-            if self._state not in {
-                InboundPublisherRuntimeState.CREATED,
-                InboundPublisherRuntimeState.RUNNING,
-            }:
-                raise InboundPublisherStateError(
-                    f"cannot stop inbound publisher worker from {self._state.value}"
-                )
-            self._state = InboundPublisherRuntimeState.STOPPING
-            self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = InboundPublisherRuntimeState.STOPPED
+        if self.state is InboundPublisherRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundPublisherStateError("cannot stop worker from an owned operation")
+        async with self._stop_lock:
+            async with self._state_lock:
+                if self._state is InboundPublisherRuntimeState.STOPPED:
+                    return
+                self._state = InboundPublisherRuntimeState.STOPPING
+                self._stop_requested.set()
+                task = self._task
+            if task is not None:
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if task.cancelled():
+                        raise ShutdownUnconfirmedError(
+                            "worker loop cancelled without drain confirmation"
+                        ) from exc
+                    raise
+                except Exception as exc:
+                    raise ShutdownUnconfirmedError(
+                        "worker loop failed before drain confirmation"
+                    ) from exc
+            async with self._tick_lock:
+                async with self._state_lock:
+                    self._task = None
+                    self._state = InboundPublisherRuntimeState.STOPPED
 
     async def run_once(self) -> InboundPublicationBatch:
         if self._state is not InboundPublisherRuntimeState.RUNNING:
@@ -896,18 +966,27 @@ class InboundPublisherWorker:
                 f"cannot run inbound publisher from {self._state.value}"
             )
         async with self._tick_lock:
-            self._ticks += 1
-            try:
-                batch = await self._publisher.publish_due()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return InboundPublicationBatch(())
-            self._considered += batch.considered
-            self._last_error = None
-            return batch
+            if self._state is not InboundPublisherRuntimeState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return InboundPublicationBatch(())
+                raise InboundPublisherStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    try:
+                        batch = await self._publisher.publish_due()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return InboundPublicationBatch(())
+                    self._considered += batch.considered
+                    self._last_error = None
+                    return batch
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> InboundPublisherWorkerSnapshot:
         async with self._state_lock:

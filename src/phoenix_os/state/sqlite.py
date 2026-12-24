@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
-from typing import cast
+from typing import NoReturn, cast
 
 from phoenix_os.events import EventBus
 from phoenix_os.observability import ObservabilityHub
@@ -133,23 +134,24 @@ class SQLiteStateStore:
         self._ensure_open()
         async with self._lock:
             self._ensure_open()
-            now = self._now()
-            self._purge_expired_locked(now)
-            row = self._connection.execute(
-                """
-                SELECT namespace, name, payload, version, created_at, updated_at, expires_at
-                FROM phoenix_state_records
-                WHERE store_id = ? AND canonical_key = ?
-                """,
-                (self._store_id, key.canonical),
-            ).fetchone()
-            self._reads += 1
-            if row is None:
-                return None
-            return cast(
-                StateRecord[T],
-                self._record_from_row(row, requested_key=cast(StateKey[object], key)),
-            )
+            with self._atomic_locked():
+                now = self._now()
+                self._purge_expired_locked(now)
+                row = self._connection.execute(
+                    """
+                    SELECT namespace, name, payload, version, created_at, updated_at, expires_at
+                    FROM phoenix_state_records
+                    WHERE store_id = ? AND canonical_key = ?
+                    """,
+                    (self._store_id, key.canonical),
+                ).fetchone()
+                self._reads += 1
+                if row is None:
+                    return None
+                return cast(
+                    StateRecord[T],
+                    self._record_from_row(row, requested_key=cast(StateKey[object], key)),
+                )
 
     async def put[T](
         self,
@@ -168,8 +170,7 @@ class SQLiteStateStore:
         async with self._lock:
             self._ensure_open()
             connection = self._connection
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with self._atomic_locked():
                 now = self._now()
                 self._purge_expired_locked(now)
                 object_key = cast(StateKey[object], key)
@@ -205,10 +206,6 @@ class SQLiteStateStore:
                         None if expires_at is None else _timestamp(expires_at),
                     ),
                 )
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
             self._writes += 1
             return StateRecord(
                 key=key,
@@ -231,24 +228,18 @@ class SQLiteStateStore:
         async with self._lock:
             self._ensure_open()
             connection = self._connection
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with self._atomic_locked():
                 now = self._now()
                 self._purge_expired_locked(now)
                 current = self._select_record_locked(key)
                 self._require_expected_version(key, expected_version, current)
                 if current is None:
-                    connection.execute("COMMIT")
                     return False
                 connection.execute(
                     "DELETE FROM phoenix_state_records WHERE store_id = ? AND canonical_key = ?",
                     (self._store_id, key.canonical),
                 )
                 self._next_revision_locked()
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
             self._deletes += 1
             return True
 
@@ -267,31 +258,32 @@ class SQLiteStateStore:
             raise ValueError("state prefix must not be blank")
         async with self._lock:
             self._ensure_open()
-            self._purge_expired_locked(self._now())
-            rows = self._connection.execute(
-                """
-                SELECT namespace, name, payload, version, created_at, updated_at, expires_at
-                FROM phoenix_state_records
-                WHERE store_id = ?
-                ORDER BY canonical_key
-                """,
-                (self._store_id,),
-            ).fetchall()
-            records: list[StateRecord[object]] = []
-            for row in rows:
-                record = self._record_from_row(row)
-                if (
-                    normalized_namespace is not None
-                    and record.key.namespace != normalized_namespace
-                ):
-                    continue
-                if normalized_prefix is not None and not record.key.name.startswith(
-                    normalized_prefix
-                ):
-                    continue
-                records.append(record)
-            self._reads += 1
-            return tuple(records)
+            with self._atomic_locked():
+                self._purge_expired_locked(self._now())
+                rows = self._connection.execute(
+                    """
+                    SELECT namespace, name, payload, version, created_at, updated_at, expires_at
+                    FROM phoenix_state_records
+                    WHERE store_id = ?
+                    ORDER BY canonical_key
+                    """,
+                    (self._store_id,),
+                ).fetchall()
+                records: list[StateRecord[object]] = []
+                for row in rows:
+                    record = self._record_from_row(row)
+                    if (
+                        normalized_namespace is not None
+                        and record.key.namespace != normalized_namespace
+                    ):
+                        continue
+                    if normalized_prefix is not None and not record.key.name.startswith(
+                        normalized_prefix
+                    ):
+                        continue
+                    records.append(record)
+                self._reads += 1
+                return tuple(records)
 
     def transaction(
         self,
@@ -310,21 +302,22 @@ class SQLiteStateStore:
         self._ensure_open()
         async with self._lock:
             self._ensure_open()
-            self._purge_expired_locked(self._now())
-            rows = self._connection.execute(
-                """
-                SELECT namespace, name, payload, version, created_at, updated_at, expires_at
-                FROM phoenix_state_records
-                WHERE store_id = ?
-                ORDER BY canonical_key
-                """,
-                (self._store_id,),
-            ).fetchall()
-            return StateSnapshot(
-                revision=self._revision_locked(),
-                records=tuple(self._record_from_row(row) for row in rows),
-                created_at=self._now(),
-            )
+            with self._atomic_locked():
+                self._purge_expired_locked(self._now())
+                rows = self._connection.execute(
+                    """
+                    SELECT namespace, name, payload, version, created_at, updated_at, expires_at
+                    FROM phoenix_state_records
+                    WHERE store_id = ?
+                    ORDER BY canonical_key
+                    """,
+                    (self._store_id,),
+                ).fetchall()
+                return StateSnapshot(
+                    revision=self._revision_locked(),
+                    records=tuple(self._record_from_row(row) for row in rows),
+                    created_at=self._now(),
+                )
 
     async def restore(
         self,
@@ -338,15 +331,14 @@ class SQLiteStateStore:
         if not isinstance(snapshot, StateSnapshot):
             raise TypeError("snapshot must be StateSnapshot")
         selected_mode = RestoreMode(mode)
-        now = self._now()
-        for record in snapshot.records:
-            if record.expires_at is not None and record.expires_at <= now:
-                raise StateSnapshotError("snapshot contains expired state")
         async with self._lock:
             self._ensure_open()
             connection = self._connection
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with self._atomic_locked():
+                now = self._now()
+                for record in snapshot.records:
+                    if record.expires_at is not None and record.expires_at <= now:
+                        raise StateSnapshotError("snapshot contains expired state")
                 self._purge_expired_locked(now)
                 if selected_mode is RestoreMode.REPLACE:
                     deleted = connection.execute(
@@ -400,10 +392,6 @@ class SQLiteStateStore:
                         ),
                     )
                     restored += 1
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
             return restored
 
     async def purge_expired(
@@ -415,38 +403,33 @@ class SQLiteStateStore:
         self._ensure_open()
         async with self._lock:
             self._ensure_open()
-            connection = self._connection
-            connection.execute("BEGIN IMMEDIATE")
-            try:
+            with self._atomic_locked():
                 removed = self._purge_expired_locked(self._now())
-                connection.execute("COMMIT")
-            except BaseException:
-                connection.execute("ROLLBACK")
-                raise
             return removed
 
     async def stats(self) -> StateStoreStats:
         self._ensure_open()
         async with self._lock:
             self._ensure_open()
-            self._purge_expired_locked(self._now())
-            records = int(
-                self._connection.execute(
-                    "SELECT COUNT(*) FROM phoenix_state_records WHERE store_id = ?",
-                    (self._store_id,),
-                ).fetchone()[0]
-            )
-            return StateStoreStats(
-                closed=self._closed,
-                revision=self._revision_locked(),
-                records=records,
-                reads=self._reads,
-                writes=self._writes,
-                deletes=self._deletes,
-                expirations=self._expirations,
-                conflicts=self._conflicts,
-                transactions=self._transactions,
-            )
+            with self._atomic_locked():
+                self._purge_expired_locked(self._now())
+                records = int(
+                    self._connection.execute(
+                        "SELECT COUNT(*) FROM phoenix_state_records WHERE store_id = ?",
+                        (self._store_id,),
+                    ).fetchone()[0]
+                )
+                return StateStoreStats(
+                    closed=self._closed,
+                    revision=self._revision_locked(),
+                    records=records,
+                    reads=self._reads,
+                    writes=self._writes,
+                    deletes=self._deletes,
+                    expirations=self._expirations,
+                    conflicts=self._conflicts,
+                    transactions=self._transactions,
+                )
 
     def _open_connection(self) -> sqlite3.Connection:
         try:
@@ -518,6 +501,62 @@ class SQLiteStateStore:
     def _ensure_open(self) -> None:
         if self._closed:
             raise StateStoreClosedError()
+
+    def _mutation_counts(self) -> tuple[int, int, int, int]:
+        return self._writes, self._deletes, self._expirations, self._transactions
+
+    def _quarantine(self, reason: str) -> NoReturn:
+        self._closed = True
+        try:
+            self._connection.close()
+        except sqlite3.Error as exc:
+            raise StateTransactionError("connection quarantine failed") from exc
+        raise StateTransactionError(reason)
+
+    def _begin_locked(self) -> None:
+        if self._connection.in_transaction:
+            self._quarantine("unexpected active state transaction")
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            if self._connection.in_transaction:
+                self._quarantine("state transaction begin outcome uncertain")
+            raise
+
+    def _rollback_locked(self, counts: tuple[int, int, int, int]) -> None:
+        if not self._connection.in_transaction:
+            self._quarantine("state transaction outcome uncertain")
+        try:
+            self._connection.execute("ROLLBACK")
+            still_active = self._connection.in_transaction
+        except BaseException as exc:
+            try:
+                self._quarantine("state rollback failed; store quarantined")
+            except StateTransactionError as failure:
+                raise failure from exc
+        if still_active:
+            self._quarantine("state rollback not confirmed")
+        self._writes, self._deletes, self._expirations, self._transactions = counts
+
+    def _commit_locked(self, counts: tuple[int, int, int, int]) -> None:
+        try:
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._rollback_locked(counts)
+            raise
+        if self._connection.in_transaction:
+            self._quarantine("state commit not confirmed")
+
+    @contextmanager
+    def _atomic_locked(self) -> Iterator[None]:
+        counts = self._mutation_counts()
+        self._begin_locked()
+        try:
+            yield
+        except BaseException:
+            self._rollback_locked(counts)
+            raise
+        self._commit_locked(counts)
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -648,26 +687,42 @@ class SQLiteStateTransaction:
         self._state = TransactionState.NEW
         self._entered = False
         self._lock_held = False
+        self._counts = store._mutation_counts()
+        self._aborted = False
+        self._owner: asyncio.Task[object] | None = None
 
     @property
     def state(self) -> TransactionState:
         return self._state
 
     async def __aenter__(self) -> SQLiteStateTransaction:
-        if self._state is not TransactionState.NEW:
+        if self._state is not TransactionState.NEW or self._owner is not None:
             raise StateTransactionError("state transaction cannot be entered twice")
         self._store._ensure_open()
-        await self._store._lock.acquire()
-        self._lock_held = True
+        owner = asyncio.current_task()
+        if owner is None:
+            raise StateTransactionError("state transaction requires an asyncio task")
+        self._owner = owner
         try:
+            await self._store._lock.acquire()
+            self._lock_held = True
             self._store._ensure_open()
-            self._store._connection.execute("BEGIN IMMEDIATE")
-            self._store._purge_expired_locked(self._store._now())
+            self._counts = self._store._mutation_counts()
+            self._store._begin_locked()
+            try:
+                self._store._purge_expired_locked(self._store._now())
+            except BaseException:
+                self._abort()
+                raise
             self._state = TransactionState.OPEN
             self._entered = True
             return self
         except BaseException:
+            if self._store.closed:
+                self._state = TransactionState.INDETERMINATE
             self._release_lock()
+            if self._state is TransactionState.NEW:
+                self._owner = None
             raise
 
     async def __aexit__(
@@ -677,8 +732,11 @@ class SQLiteStateTransaction:
         traceback: TracebackType | None,
     ) -> None:
         del exc, traceback
+        self._require_owner()
         if self._state is not TransactionState.OPEN:
             self._release_lock()
+            if exc_type is None and self._aborted:
+                raise StateTransactionError("state transaction aborted")
             return
         if exc_type is None:
             await self.commit()
@@ -687,9 +745,11 @@ class SQLiteStateTransaction:
 
     async def get[T](self, key: StateKey[T]) -> StateRecord[T] | None:
         self._require_open()
-        current = self._store._select_record_locked(cast(StateKey[object], key))
-        self._store._reads += 1
-        return cast(StateRecord[T] | None, current)
+        with self._operation():
+            self._store._purge_expired_locked(self._store._now())
+            current = self._store._select_record_locked(cast(StateKey[object], key))
+            self._store._reads += 1
+            return cast(StateRecord[T] | None, current)
 
     async def put[T](
         self,
@@ -700,52 +760,54 @@ class SQLiteStateTransaction:
         ttl: timedelta | None = None,
     ) -> StateRecord[T]:
         self._require_open()
-        if ttl is not None and ttl <= timedelta(0):
-            raise ValueError("state TTL must be positive")
-        payload = self._store._codec.encode(value)
-        object_key = cast(StateKey[object], key)
-        current = self._store._select_record_locked(object_key)
-        self._store._require_expected_version(object_key, expected_version, current)
-        now = self._store._now()
-        revision = self._store._next_revision_locked()
-        created_at = now if current is None else current.created_at
-        expires_at = None if ttl is None else now + ttl
-        self._store._connection.execute(
-            """
-            INSERT INTO phoenix_state_records (
-                store_id, canonical_key, namespace, name, payload, version,
-                created_at, updated_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(store_id, canonical_key) DO UPDATE SET
-                namespace = excluded.namespace,
-                name = excluded.name,
-                payload = excluded.payload,
-                version = excluded.version,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                expires_at = excluded.expires_at
-            """,
-            (
-                self._store._store_id,
-                key.canonical,
-                key.namespace,
-                key.name,
-                payload,
-                revision,
-                _timestamp(created_at),
-                _timestamp(now),
-                None if expires_at is None else _timestamp(expires_at),
-            ),
-        )
-        self._store._writes += 1
-        return StateRecord(
-            key=key,
-            value=value,
-            version=revision,
-            created_at=created_at,
-            updated_at=now,
-            expires_at=expires_at,
-        )
+        with self._operation():
+            self._store._purge_expired_locked(self._store._now())
+            if ttl is not None and ttl <= timedelta(0):
+                raise ValueError("state TTL must be positive")
+            payload = self._store._codec.encode(value)
+            object_key = cast(StateKey[object], key)
+            current = self._store._select_record_locked(object_key)
+            self._store._require_expected_version(object_key, expected_version, current)
+            now = self._store._now()
+            revision = self._store._next_revision_locked()
+            created_at = now if current is None else current.created_at
+            expires_at = None if ttl is None else now + ttl
+            self._store._connection.execute(
+                """
+                INSERT INTO phoenix_state_records (
+                    store_id, canonical_key, namespace, name, payload, version,
+                    created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(store_id, canonical_key) DO UPDATE SET
+                    namespace = excluded.namespace,
+                    name = excluded.name,
+                    payload = excluded.payload,
+                    version = excluded.version,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    self._store._store_id,
+                    key.canonical,
+                    key.namespace,
+                    key.name,
+                    payload,
+                    revision,
+                    _timestamp(created_at),
+                    _timestamp(now),
+                    None if expires_at is None else _timestamp(expires_at),
+                ),
+            )
+            self._store._writes += 1
+            return StateRecord(
+                key=key,
+                value=value,
+                version=revision,
+                created_at=created_at,
+                updated_at=now,
+                expires_at=expires_at,
+            )
 
     async def delete(
         self,
@@ -754,17 +816,19 @@ class SQLiteStateTransaction:
         expected_version: int | None = None,
     ) -> bool:
         self._require_open()
-        current = self._store._select_record_locked(key)
-        self._store._require_expected_version(key, expected_version, current)
-        if current is None:
-            return False
-        self._store._connection.execute(
-            "DELETE FROM phoenix_state_records WHERE store_id = ? AND canonical_key = ?",
-            (self._store._store_id, key.canonical),
-        )
-        self._store._next_revision_locked()
-        self._store._deletes += 1
-        return True
+        with self._operation():
+            self._store._purge_expired_locked(self._store._now())
+            current = self._store._select_record_locked(key)
+            self._store._require_expected_version(key, expected_version, current)
+            if current is None:
+                return False
+            self._store._connection.execute(
+                "DELETE FROM phoenix_state_records WHERE store_id = ? AND canonical_key = ?",
+                (self._store._store_id, key.canonical),
+            )
+            self._store._next_revision_locked()
+            self._store._deletes += 1
+            return True
 
     async def list(
         self,
@@ -773,30 +837,63 @@ class SQLiteStateTransaction:
         prefix: str | None = None,
     ) -> tuple[StateRecord[object], ...]:
         self._require_open()
-        normalized_namespace = None if namespace is None else StateKey(namespace, "probe").namespace
-        normalized_prefix = None if prefix is None else prefix.strip().lower()
-        rows = self._store._connection.execute(
-            """
-            SELECT namespace, name, payload, version, created_at, updated_at, expires_at
-            FROM phoenix_state_records
-            WHERE store_id = ?
-            ORDER BY canonical_key
-            """,
-            (self._store._store_id,),
-        ).fetchall()
-        records = tuple(self._store._record_from_row(row) for row in rows)
-        self._store._reads += 1
-        return tuple(
-            record
-            for record in records
-            if (normalized_namespace is None or record.key.namespace == normalized_namespace)
-            and (normalized_prefix is None or record.key.name.startswith(normalized_prefix))
-        )
+        with self._operation():
+            self._store._purge_expired_locked(self._store._now())
+            normalized_namespace = (
+                None if namespace is None else StateKey(namespace, "probe").namespace
+            )
+            normalized_prefix = None if prefix is None else prefix.strip().lower()
+            rows = self._store._connection.execute(
+                """
+                SELECT namespace, name, payload, version, created_at, updated_at, expires_at
+                FROM phoenix_state_records
+                WHERE store_id = ?
+                ORDER BY canonical_key
+                """,
+                (self._store._store_id,),
+            ).fetchall()
+            records = tuple(self._store._record_from_row(row) for row in rows)
+            self._store._reads += 1
+            return tuple(
+                record
+                for record in records
+                if (normalized_namespace is None or record.key.namespace == normalized_namespace)
+                and (normalized_prefix is None or record.key.name.startswith(normalized_prefix))
+            )
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        try:
+            yield
+        except BaseException:
+            self._aborted = True
+            try:
+                self._abort()
+            finally:
+                self._release_lock()
+            raise
+
+    def _abort(self) -> None:
+        try:
+            self._store._rollback_locked(self._counts)
+        except BaseException:
+            self._state = TransactionState.INDETERMINATE
+            raise
+        self._state = TransactionState.ROLLED_BACK
 
     async def commit(self) -> None:
         self._require_open()
         try:
-            self._store._connection.execute("COMMIT")
+            self._store._commit_locked(self._counts)
+        except BaseException:
+            self._state = (
+                TransactionState.INDETERMINATE
+                if self._store.closed
+                else TransactionState.ROLLED_BACK
+            )
+            self._aborted = True
+            raise
+        else:
             self._store._transactions += 1
             self._state = TransactionState.COMMITTED
         finally:
@@ -805,13 +902,17 @@ class SQLiteStateTransaction:
     async def rollback(self) -> None:
         self._require_open()
         try:
-            self._store._connection.execute("ROLLBACK")
-            self._state = TransactionState.ROLLED_BACK
+            self._abort()
         finally:
             self._release_lock()
 
+    def _require_owner(self) -> None:
+        if self._owner is None or asyncio.current_task() is not self._owner:
+            raise StateTransactionError("state transaction belongs to a different task")
+
     def _require_open(self) -> None:
-        if self._state is not TransactionState.OPEN or not self._entered:
+        self._require_owner()
+        if self._state is not TransactionState.OPEN or not self._entered or not self._lock_held:
             raise StateTransactionError("state transaction is not open")
         self._store._ensure_open()
 

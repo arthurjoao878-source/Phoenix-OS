@@ -16,6 +16,7 @@ from phoenix_os.agent import (
     AgentWorkspaceCleanupRuntimeConfiguration,
 )
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 class _ImmediateOwner:
@@ -193,15 +194,21 @@ async def test_cleanup_runtime_shutdown_is_bounded_when_owner_suppresses_cancel(
     await runtime.start(RuntimeContext(services={}))
     await asyncio.wait_for(owner.started.wait(), timeout=0.5)
 
-    await asyncio.wait_for(runtime.close(), timeout=0.5)
-
+    worker = runtime._worker
+    assert worker is not None
+    try:
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(runtime.close(), timeout=0.5)
+        assert runtime.closed is False
+        assert runtime.running is False
+        assert runtime._worker is worker
+        await asyncio.wait_for(owner.cancelled.wait(), timeout=0.5)
+    finally:
+        owner.release.set()
+        await asyncio.wait_for(owner.finished.wait(), timeout=0.5)
+        await asyncio.wait_for(worker, timeout=0.5)
+        await runtime.close()
     assert runtime.closed is True
-    assert runtime.running is False
-    await asyncio.wait_for(owner.cancelled.wait(), timeout=0.5)
-
-    owner.release.set()
-    await asyncio.wait_for(owner.finished.wait(), timeout=0.5)
-    await asyncio.sleep(0)
     assert runtime.queued_cycles == 0
 
 

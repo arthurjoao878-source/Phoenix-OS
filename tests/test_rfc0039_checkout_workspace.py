@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from pathlib import Path
 from uuid import UUID
 
@@ -354,3 +355,50 @@ async def test_read_prefixes_are_independently_enforced_for_list_and_read(tmp_pa
         await adapter.list("private")
     with pytest.raises(AgentCodecError):
         await adapter.read("private/x.txt", run_id=_RUN_ID)
+
+
+@pytest.mark.asyncio
+async def test_files_beside_a_protected_database_are_protected(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    state = root / "src" / "agent.sqlite3"
+    names = [state.name + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+    for name in (*names, "agent.sqlite3-notes.txt"):
+        (root / "src" / name).write_text("text", encoding="utf-8")
+
+    adapter = _adapter(root, patch_prefixes=("src",), protected_paths=(state,))
+
+    for name in names:
+        with pytest.raises(AgentCodecError):
+            await adapter.read(f"src/{name}", run_id=_RUN_ID)
+        with pytest.raises(AgentCodecError):
+            adapter._patch_target_for_commit(f"src/{name}")
+    listing = await adapter.list("src")
+    assert [entry.logical_path for entry in listing.entries] == ["src/agent.sqlite3-notes.txt"]
+
+
+@pytest.mark.asyncio
+async def test_windows_junction_never_reaches_another_folder(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("junctions exist only on Windows")
+    import _winapi
+
+    root = _root(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+    folder = root / "src" / "folder"
+    folder.mkdir()
+    (folder / "secret.txt").write_text("project", encoding="utf-8")
+    adapter = _adapter(root, patch_prefixes=("src",))
+    assert (await adapter.read("src/folder/secret.txt", run_id=_RUN_ID)).text == "project"
+
+    folder.rename(tmp_path / "moved")
+    _winapi.CreateJunction(str(outside), str(folder))
+
+    with pytest.raises(AgentCodecError):
+        await adapter.read("src/folder/secret.txt", run_id=_RUN_ID)
+    with pytest.raises(AgentCodecError):
+        await adapter.list("src/folder")
+    with pytest.raises(AgentCodecError):
+        adapter._patch_target_for_commit("src/folder/secret.txt")
+    assert (await adapter.list("src")).entries == ()

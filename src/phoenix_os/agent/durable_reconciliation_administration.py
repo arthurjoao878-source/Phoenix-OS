@@ -348,6 +348,7 @@ class DurableReconciliationAdministration:
         self._clock: DurableReconciliationAdministrationClock = selected_clock
         self._preparation_id_factory = preparation_id_factory
         self._preparations: dict[UUID, _DurableReconciliationPreparedState] = {}
+        self._unconfirmed_releases: set[DurableLease] = set()
         self._closed = False
         self._lock = asyncio.Lock()
         self._operation_lock = asyncio.Lock()
@@ -563,8 +564,6 @@ class DurableReconciliationAdministration:
         )
         lease = prepared_state.lease
 
-        committed = False
-        failure: BaseException | None = None
         try:
             if not lease.active_at(now):
                 raise AgentStateConflictError()
@@ -606,7 +605,6 @@ class DurableReconciliationAdministration:
                     now=now,
                     lookup_result=prepared_state.lookup_result,
                 )
-                committed = True
             except AgentError:
                 raise
             except asyncio.CancelledError:
@@ -645,18 +643,8 @@ class DurableReconciliationAdministration:
                 applied_at=applied.created_at,
                 checkpoint_digest=applied.digest,
             )
-        except (Exception, asyncio.CancelledError) as exception:
-            failure = exception
-            raise
         finally:
-            try:
-                await _await_drain(self._lease_manager.release(lease, now=now))
-            except asyncio.CancelledError:
-                if not committed and failure is None:
-                    raise
-            except Exception:
-                if not committed and failure is None:
-                    raise AgentServiceUnavailableError() from None
+            await self._release_reserved_lease(lease, release_at=now)
 
         await self._observe_success(result, applied, context=audit_context)
         return result
@@ -697,13 +685,17 @@ class DurableReconciliationAdministration:
                     except (Exception, asyncio.CancelledError) as exception:
                         if failure is None:
                             failure = exception
-                    finally:
+                    else:
                         async with self._lock:
                             if self._preparations.get(preparation_id) is state:
                                 del self._preparations[preparation_id]
 
-                if failure is not None:
-                    raise failure
+                if failure is not None or self._unconfirmed_releases:
+                    from phoenix_os.runtime.errors import ShutdownUnconfirmedError
+
+                    raise ShutdownUnconfirmedError(
+                        "reconciliation lease release unconfirmed"
+                    ) from failure
 
     async def _consume_preparation(
         self,
@@ -826,14 +818,19 @@ class DurableReconciliationAdministration:
         *,
         release_at: datetime,
     ) -> None:
+        if lease in self._unconfirmed_releases:
+            raise AgentServiceUnavailableError()
         try:
-            await _await_drain(self._lease_manager.release(lease, now=release_at))
-        except AgentStateConflictError:
-            return
+            await _await_drain(
+                self._lease_manager.release(lease, now=release_at),
+                preserve_confirmed_result=True,
+            )
         except asyncio.CancelledError:
+            self._unconfirmed_releases.add(lease)
             raise
-        except Exception:
-            raise AgentServiceUnavailableError() from None
+        except Exception as exception:
+            self._unconfirmed_releases.add(lease)
+            raise AgentServiceUnavailableError() from exception
 
     def _now(self) -> datetime:
         try:
@@ -847,11 +844,13 @@ class DurableReconciliationAdministration:
         return value
 
     def _ensure_open(self) -> None:
-        if self._closed:
+        if self._closed or self._unconfirmed_releases:
             raise AgentServiceUnavailableError()
 
 
-async def _await_drain(operation: Awaitable[None]) -> None:
+async def _await_drain(
+    operation: Awaitable[None], *, preserve_confirmed_result: bool = False
+) -> None:
     task = asyncio.ensure_future(operation)
     cancelled = False
     while True:
@@ -863,7 +862,7 @@ async def _await_drain(operation: Awaitable[None]) -> None:
             if task.done():
                 break
     task.result()
-    if cancelled:
+    if cancelled and not preserve_confirmed_result:
         raise asyncio.CancelledError()
 
 

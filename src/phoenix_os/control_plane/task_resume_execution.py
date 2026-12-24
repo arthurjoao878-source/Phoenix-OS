@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from phoenix_os.agent.contracts import AgentRunRequest, AgentRunResult
@@ -46,6 +47,7 @@ async def execute_same_lease_durable_task_resume(
     now: datetime,
     cancellation: AgentCancellationToken | None = None,
     clock: Callable[[], datetime] = _utc_now,
+    restart_from_task: bool = False,
 ) -> AgentRunResult:
     """Prepare, activate, continue, then release one exact existing durable run."""
 
@@ -67,6 +69,7 @@ async def execute_same_lease_durable_task_resume(
         plan=plan,
         now=now,
         clock=clock,
+        restart_from_task=restart_from_task,
     )
     try:
         activation = await activate_prepared_same_lease_durable_task_resume(
@@ -77,18 +80,20 @@ async def execute_same_lease_durable_task_resume(
             now=clock(),
             clock=clock,
         )
+        # Admission narrows the limits to the execution profile, exactly as for a new run.
+        admitted = prepared.live_state.request
         if (
             activation.prepared is not prepared
             or prepared.released
             or prepared.live_state.released
-            or prepared.live_state.request != request
+            or admitted != replace(request, limits=admitted.limits)
             or activation.checkpoint.metadata.budget != prepared.checkpoint.metadata.budget
         ):
             raise RuntimeError("same-lease durable resume activation continuity failed")
 
         if support.authority_freshness is None:
             result = await owner.coordinator.continue_same_lease(
-                request,
+                admitted,
                 prepared.live_state.binding,
                 authority.context,
                 active_checkpoint=activation.checkpoint,
@@ -98,7 +103,7 @@ async def execute_same_lease_durable_task_resume(
             )
         else:
             result = await owner.coordinator.continue_same_lease(
-                request,
+                admitted,
                 prepared.live_state.binding,
                 authority.context,
                 active_checkpoint=activation.checkpoint,

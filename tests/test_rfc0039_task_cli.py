@@ -369,3 +369,39 @@ def test_unbound_task_runtime_fails_closed_without_task_content(
     assert captured.err == "phoenix: task runtime unavailable\n"
     assert "sensitive task text" not in captured.out
     assert "sensitive task text" not in captured.err
+
+
+@pytest.mark.parametrize(
+    "version,expected_exit", [("4", 0), ("0", 3), ("-1", 3), ("9223372036854775808", 3)]
+)
+def test_recover_cli_requires_bounded_expected_version(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    expected_exit: int,
+) -> None:
+    config = _write_config(tmp_path)
+    calls: list[tuple[str, int]] = []
+
+    class RecoveryBridge(_FakeBridge):
+        def recover(
+            self, *, configuration: Any, run_id: str, expected_version: int
+        ) -> TaskRunSummary:
+            assert configuration.source.is_absolute()
+            calls.append((run_id, expected_version))
+            return TaskRunSummary(1, "task-1", run_id, "indeterminate_model")
+
+    monkeypatch.setattr(task_cli, "_task_runtime_bridge", lambda: RecoveryBridge())
+    assert (
+        cli.main(
+            ["task", "recover", _RUN_ID, "--config", str(config), "--expected-version", version]
+        )
+        == expected_exit
+    )
+    captured = capsys.readouterr()
+    if expected_exit == 0:
+        assert calls == [(_RUN_ID, 4)]
+        assert json.loads(captured.out)["status"] == "indeterminate_model"
+    else:
+        assert not calls and captured.out == ""

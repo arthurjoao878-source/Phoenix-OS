@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Protocol, cast, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
+from phoenix_os._core_operation_drain import CoreOperationDrain
 from phoenix_os.agent.errors import (
     AgentCodecError,
     AgentError,
@@ -18,6 +20,7 @@ from phoenix_os.agent.workspace_contracts import (
     ArtifactImportRequest,
     ArtifactTransferDirection,
     ArtifactTransferReceipt,
+    _workspace_quarantined,
 )
 from phoenix_os.agent.workspace_observer import (
     AgentWorkspaceObserver,
@@ -29,11 +32,20 @@ from phoenix_os.agent.workspace_observer import (
 )
 from phoenix_os.policy import SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 MAX_WORKSPACE_TRANSFER_RUNTIME_OPERATION_TIMEOUT = timedelta(minutes=5)
 MAX_WORKSPACE_TRANSFER_RUNTIME_QUEUE_CAPACITY = 4_096
 MAX_WORKSPACE_TRANSFER_RUNTIME_SETTLEMENT_TIMEOUT = timedelta(seconds=30)
 MAX_WORKSPACE_TRANSFER_RUNTIME_WORKERS = 64
+
+
+def _create_owned_task[T](coro: Coroutine[Any, Any, T], *, name: str) -> asyncio.Task[T]:
+    try:
+        return asyncio.create_task(coro, name=name)
+    except BaseException:
+        coro.close()
+        raise
 
 
 def _duration_ms(started: float) -> int:
@@ -186,8 +198,24 @@ class AgentWorkspaceTransferRuntime:
             maxsize=configuration.queue_capacity
         )
         self._workers: tuple[asyncio.Task[None], ...] = ()
+        self._active_jobs: dict[asyncio.Task[object], _TransferJob] = {}
         self._started = False
+        self._startup_failed = False
+        self._worker_failed = False
         self._closed = False
+        self._closing = False
+        self._close_lock = asyncio.Lock()
+        self._operation_lineage = CoreOperationDrain()
+        self._operations: set[asyncio.Task[ArtifactTransferReceipt]] = set()
+        self._cancel_requested: set[asyncio.Task[ArtifactTransferReceipt]] = set()
+        self._monitors: set[asyncio.Task[bool]] = set()
+        # One start monitor per queued/active export, one cancellation
+        # monitor per worker. Retired but unsettled monitors retain capacity.
+        self._monitor_capacity = configuration.queue_capacity + 2 * configuration.worker_count
+
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._closed
 
     @property
     def closed(self) -> bool:
@@ -195,7 +223,13 @@ class AgentWorkspaceTransferRuntime:
 
     @property
     def running(self) -> bool:
-        return self._started and not self._closed
+        return (
+            self._started
+            and not self._closed
+            and not self._worker_failed
+            and not _workspace_quarantined(self._service)
+            and not any(worker.done() for worker in self._workers)
+        )
 
     @property
     def queued_transfers(self) -> int:
@@ -204,19 +238,28 @@ class AgentWorkspaceTransferRuntime:
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
-        if self._closed:
+        if self._closed or self._closing or self._startup_failed or self._worker_failed:
             raise AgentServiceUnavailableError()
         self._require_service_open()
         if self._started:
+            if not self.running:
+                raise AgentServiceUnavailableError()
             return
 
-        self._workers = tuple(
-            asyncio.create_task(
-                self._worker_loop(),
-                name=f"phoenix-agent-workspace-transfer-{index}",
-            )
-            for index in range(self._configuration.worker_count)
-        )
+        for index in range(self._configuration.worker_count):
+            coro = self._worker_loop()
+            try:
+                worker = asyncio.create_task(
+                    coro,
+                    name=f"phoenix-agent-workspace-transfer-{index}",
+                )
+            except BaseException:
+                coro.close()
+                self._startup_failed = True
+                # Retain each previously created worker for confirmed close.
+                raise
+            self._workers = (*self._workers, worker)
+            worker.add_done_callback(self._worker_finished)
         self._started = True
 
     async def stop(self, context: RuntimeContext) -> None:
@@ -309,44 +352,87 @@ class AgentWorkspaceTransferRuntime:
         return receipt
 
     async def close(self) -> None:
-        if self._closed:
-            return
+        if self._operation_lineage.has_active_lineage() or asyncio.current_task() in self._workers:
+            raise ShutdownUnconfirmedError("cannot close transfer runtime from owned work")
+        async with self._close_lock:
+            if self._closed:
+                return
+            if not self._closing:
+                self._closing = True
+                self._started = False
+                self._reject_queued_jobs()
+                for worker in self._workers:
+                    active = self._active_jobs.get(worker)
+                    if active is not None:
+                        active.cancel_event.set()
+                    elif not worker.done():
+                        worker.cancel()
+            tasks = {*self._workers, *self._operations, *self._monitors}
+            if tasks:
+                _, pending = await asyncio.wait(
+                    tasks, timeout=self._configuration.operation_timeout.total_seconds()
+                )
+                if pending:
+                    raise ShutdownUnconfirmedError("workspace transfer work still active")
+            for worker in self._workers:
+                _consume_worker_task_result(worker)
+            self._workers = ()
+            self._closed = True
 
-        self._closed = True
-        self._started = False
-
+    def _reject_queued_jobs(self) -> None:
         while True:
             try:
                 job = self._queue.get_nowait()
             except asyncio.QueueEmpty:
-                break
+                return
             job.cancel_event.set()
             if not job.future.done():
                 job.future.set_exception(AgentServiceUnavailableError())
             self._queue.task_done()
 
-        workers = self._workers
-        self._workers = ()
-        for worker in workers:
-            worker.cancel()
+    def _worker_finished(self, worker: asyncio.Task[None]) -> None:
+        _consume_worker_task_result(worker)
+        if self._started and not self._closing and not self._startup_failed:
+            self._worker_failed = True
+            self._reject_queued_jobs()
 
-        if not workers:
-            return
+    async def _invoke_transfer(self, job: _TransferJob) -> ArtifactTransferReceipt:
+        with self._operation_lineage.lineage_scope():
+            if _workspace_quarantined(self._service):
+                raise AgentServiceUnavailableError()
+            if isinstance(job, _ImportJob):
+                return await self._service.import_artifact(job.request, job.context)
+            return await self._service.export_artifact(job.request, job.context)
 
-        try:
-            done, pending = await asyncio.wait(
-                set(workers),
-                timeout=self._configuration.operation_timeout.total_seconds(),
-            )
-        except asyncio.CancelledError:
-            for worker in workers:
-                worker.add_done_callback(_consume_worker_task_result)
-            raise
+    def _create_monitor(self, coro: Coroutine[Any, Any, bool], *, name: str) -> asyncio.Task[bool]:
+        if len(self._monitors) >= self._monitor_capacity:
+            # A task may be done before its scheduled done callback runs.
+            self._monitors.difference_update({task for task in self._monitors if task.done()})
+        if len(self._monitors) >= self._monitor_capacity:
+            coro.close()
+            raise AgentServiceUnavailableError()
+        task = _create_owned_task(coro, name=name)
+        self._monitors.add(task)
+        task.add_done_callback(self._monitor_finished)
+        return task
 
-        for worker in done:
-            _consume_worker_task_result(worker)
-        for worker in pending:
-            worker.add_done_callback(_consume_worker_task_result)
+    def _monitor_finished(self, task: asyncio.Task[bool]) -> None:
+        self._monitors.discard(task)
+        _consume_cancel_wait_result(task)
+
+    def _track_operation(self, operation: asyncio.Task[ArtifactTransferReceipt]) -> None:
+        self._operations.add(operation)
+        operation.add_done_callback(self._operation_finished)
+
+    def _operation_finished(self, operation: asyncio.Task[ArtifactTransferReceipt]) -> None:
+        self._operations.discard(operation)
+        self._cancel_requested.discard(operation)
+        _consume_receipt_task_result(operation)
+
+    def _request_operation_cancel(self, operation: asyncio.Task[ArtifactTransferReceipt]) -> None:
+        if not operation.done() and operation not in self._cancel_requested:
+            self._cancel_requested.add(operation)
+            operation.cancel()
 
     def _observe(
         self,
@@ -446,10 +532,16 @@ class AgentWorkspaceTransferRuntime:
     ) -> ArtifactTransferReceipt:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._configuration.operation_timeout.total_seconds()
-        started_wait = asyncio.create_task(
-            started_event.wait(),
-            name="phoenix-agent-workspace-transfer-export-start",
-        )
+        try:
+            started_wait = self._create_monitor(
+                started_event.wait(),
+                name="phoenix-agent-workspace-transfer-export-start",
+            )
+        except Exception:
+            # Admission has not yielded to the worker yet.
+            cancel_event.set()
+            future.cancel()
+            raise AgentServiceUnavailableError() from None
         try:
             remaining = max(0.0, deadline - loop.time())
             waitables: set[asyncio.Future[object]] = {
@@ -463,7 +555,6 @@ class AgentWorkspaceTransferRuntime:
             )
         except asyncio.CancelledError:
             started_wait.cancel()
-            started_wait.add_done_callback(_consume_cancel_wait_result)
             if not started_event.is_set():
                 cancel_event.set()
                 if not future.done():
@@ -477,19 +568,16 @@ class AgentWorkspaceTransferRuntime:
 
         if future in done:
             started_wait.cancel()
-            started_wait.add_done_callback(_consume_cancel_wait_result)
             return self._receipt_result(future)
 
         if started_wait not in done and not started_event.is_set():
             started_wait.cancel()
-            started_wait.add_done_callback(_consume_cancel_wait_result)
             cancel_event.set()
             if not future.done():
                 future.cancel()
             raise AgentServiceUnavailableError()
 
         started_wait.cancel()
-        started_wait.add_done_callback(_consume_cancel_wait_result)
 
         remaining = max(0.0, deadline - loop.time())
         try:
@@ -558,10 +646,13 @@ class AgentWorkspaceTransferRuntime:
             raise AgentServiceUnavailableError()
 
     async def _worker_loop(self) -> None:
-        while True:
+        worker = asyncio.current_task()
+        assert worker is not None
+        while self.running:
             job = await self._queue.get()
+            self._active_jobs[worker] = job
             try:
-                if job.future.done() or job.cancel_event.is_set():
+                if not self.running or job.future.done() or job.cancel_event.is_set():
                     if not job.future.done():
                         job.future.set_exception(AgentServiceUnavailableError())
                     continue
@@ -569,42 +660,60 @@ class AgentWorkspaceTransferRuntime:
                     await self._run_import_job(job)
                 else:
                     await self._run_export_job(job)
+            except BaseException:
+                job.cancel_event.set()
+                if not job.future.done():
+                    job.future.set_exception(AgentServiceUnavailableError())
+                raise
             finally:
+                self._active_jobs.pop(worker, None)
                 self._queue.task_done()
 
     async def _run_import_job(self, job: _ImportJob) -> None:
-        operation = asyncio.create_task(
-            self._service.import_artifact(job.request, job.context),
-            name="phoenix-agent-workspace-transfer-import",
-        )
-        cancel_wait = asyncio.create_task(
-            job.cancel_event.wait(),
-            name="phoenix-agent-workspace-transfer-import-cancel",
-        )
+        try:
+            cancel_wait = self._create_monitor(
+                job.cancel_event.wait(),
+                name="phoenix-agent-workspace-transfer-import-cancel",
+            )
+        except Exception:
+            if not job.future.done():
+                job.future.set_exception(AgentServiceUnavailableError())
+            return
+        try:
+            operation = _create_owned_task(
+                self._invoke_transfer(job),
+                name="phoenix-agent-workspace-transfer-import",
+            )
+        except BaseException as exc:
+            cancel_wait.cancel()
+            if not job.future.done():
+                job.future.set_exception(AgentServiceUnavailableError())
+            if not isinstance(exc, Exception):
+                raise
+            return
+        self._track_operation(operation)
         try:
             done, _pending = await asyncio.wait(
                 {operation, cancel_wait},
                 return_when=asyncio.FIRST_COMPLETED,
             )
         except asyncio.CancelledError:
-            operation.cancel()
-            operation.add_done_callback(_consume_receipt_task_result)
+            self._request_operation_cancel(operation)
             cancel_wait.cancel()
-            cancel_wait.add_done_callback(_consume_cancel_wait_result)
             if not job.future.done():
                 job.future.set_exception(AgentServiceUnavailableError())
             raise
 
         if cancel_wait in done and operation not in done:
-            operation.cancel()
+            self._request_operation_cancel(operation)
             try:
                 await asyncio.wait({operation})
             except asyncio.CancelledError:
-                operation.add_done_callback(_consume_receipt_task_result)
+                if not job.future.done():
+                    job.future.set_exception(AgentServiceUnavailableError())
                 raise
 
         cancel_wait.cancel()
-        cancel_wait.add_done_callback(_consume_cancel_wait_result)
         self._complete_job_from_operation(
             job.future,
             operation,
@@ -615,45 +724,85 @@ class AgentWorkspaceTransferRuntime:
     async def _run_export_job(self, job: _ExportJob) -> None:
         # Fresh authorization remains inside AgentWorkspaceService and therefore
         # happens only after dequeue, immediately before its provider boundary.
+        try:
+            cancel_wait = self._create_monitor(
+                job.cancel_event.wait(),
+                name="phoenix-agent-workspace-transfer-export-cancel",
+            )
+        except Exception:
+            if not job.future.done():
+                job.future.set_exception(AgentServiceUnavailableError())
+            return
+        try:
+            operation = _create_owned_task(
+                self._invoke_transfer(job),
+                name="phoenix-agent-workspace-transfer-export",
+            )
+        except BaseException as exc:
+            cancel_wait.cancel()
+            if not job.future.done():
+                job.future.set_exception(AgentServiceUnavailableError())
+            if not isinstance(exc, Exception):
+                raise
+            return
+        self._track_operation(operation)
         job.started_event.set()
-        operation = asyncio.create_task(
-            self._service.export_artifact(job.request, job.context),
-            name="phoenix-agent-workspace-transfer-export",
-        )
-        cancel_wait = asyncio.create_task(
-            job.cancel_event.wait(),
-            name="phoenix-agent-workspace-transfer-export-cancel",
-        )
         try:
             done, _pending = await asyncio.wait(
                 {operation, cancel_wait},
                 return_when=asyncio.FIRST_COMPLETED,
             )
         except asyncio.CancelledError:
-            operation.cancel()
-            operation.add_done_callback(_consume_receipt_task_result)
+            self._request_operation_cancel(operation)
             cancel_wait.cancel()
-            cancel_wait.add_done_callback(_consume_cancel_wait_result)
-            if not job.future.done():
-                job.future.set_exception(AgentServiceUnavailableError())
+            await self._settle_export_after_worker_loss(job, operation)
             raise
 
         if cancel_wait in done and operation not in done:
-            operation.cancel()
+            self._request_operation_cancel(operation)
             try:
                 await asyncio.wait({operation})
             except asyncio.CancelledError:
-                operation.add_done_callback(_consume_receipt_task_result)
+                cancel_wait.cancel()
+                await self._settle_export_after_worker_loss(job, operation)
                 raise
 
         cancel_wait.cancel()
-        cancel_wait.add_done_callback(_consume_cancel_wait_result)
         self._complete_job_from_operation(
             job.future,
             operation,
             expected_direction=ArtifactTransferDirection.EXPORT,
             request=job.request,
         )
+
+    async def _settle_export_after_worker_loss(
+        self, job: _ExportJob, operation: asyncio.Task[ArtifactTransferReceipt]
+    ) -> None:
+        # Seal admission immediately, even while this worker still owns a
+        # bounded settlement attempt. Never repeat provider cancellation.
+        self._worker_failed = True
+        self._reject_queued_jobs()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._configuration.settlement_timeout.total_seconds()
+        while not operation.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait({operation}, timeout=remaining)
+            except asyncio.CancelledError:
+                # Repeated worker cancellation cannot extend the deadline.
+                continue
+        if operation.done():
+            self._complete_job_from_operation(
+                job.future,
+                operation,
+                expected_direction=ArtifactTransferDirection.EXPORT,
+                request=job.request,
+            )
+        elif not job.future.done():
+            # Operation ownership remains in _operations until termination.
+            job.future.set_exception(AgentServiceUnavailableError())
 
     def _complete_job_from_operation(
         self,
@@ -708,6 +857,10 @@ class AgentWorkspaceTransferRuntime:
                 and receipt.version != request.expected_version
             ):
                 raise AgentCodecError("workspace transfer receipt is invalid")
+            if isinstance(request, ArtifactImportRequest) and receipt.version.value != (
+                1 if request.expected_version is None else request.expected_version.value + 1
+            ):
+                raise AgentCodecError("workspace transfer receipt is invalid")
         return receipt
 
     @classmethod
@@ -732,7 +885,7 @@ class AgentWorkspaceTransferRuntime:
             raise TypeError("context must be SecurityContext")
 
     def _ensure_running(self) -> None:
-        if self._closed or not self._started:
+        if not self.running:
             raise AgentServiceUnavailableError()
         self._require_service_open()
 
@@ -741,5 +894,5 @@ class AgentWorkspaceTransferRuntime:
             closed = self._service.closed
         except Exception:
             raise AgentServiceUnavailableError() from None
-        if not isinstance(closed, bool) or closed:
+        if not isinstance(closed, bool) or closed or _workspace_quarantined(self._service):
             raise AgentServiceUnavailableError()

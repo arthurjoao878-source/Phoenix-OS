@@ -125,6 +125,14 @@ def _configuration_compatibility_digest(
     )
 
 
+def require_exact_configuration_compatibility(
+    configuration: AgentServiceConfiguration, policy: DurableCompatibilityPolicy
+) -> None:
+    """Ensure a server-selected feature is included in the root compatibility digest."""
+    if policy.current.configuration != _configuration_compatibility_digest(configuration):
+        raise ValueError("durable configuration compatibility does not match live configuration")
+
+
 def _require_registry_matches_configuration(
     configuration: AgentServiceConfiguration,
     registry: ToolRegistry,

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -31,6 +33,10 @@ from phoenix_os.agent.checkout_authorization import (
     CheckoutListAuthorizationRequest,
     CheckoutPatchAuthorizationRequest,
     CheckoutReadAuthorizationRequest,
+)
+from phoenix_os.agent.checkout_patch_agent_tool import (
+    CHECKOUT_PATCH_TOOL_ID,
+    CheckoutPatchToolAdapter,
 )
 from phoenix_os.agent.checkout_workspace import (
     RegisteredDevelopmentCheckoutAdapter,
@@ -309,6 +315,42 @@ def test_checkout_list_result_rejects_changed_registration_identity(
         )
 
 
+@pytest.mark.parametrize("tool_id", [CHECKOUT_LIST_TOOL_ID, CHECKOUT_READ_TOOL_ID])
+def test_unavailable_answer_keeps_workspace_lineage_and_cannot_be_forged(
+    tmp_path: Path, tool_id: ToolId
+) -> None:
+    adapter = _adapter(_checkout(tmp_path), tool_id)
+    key = "prefix" if tool_id == CHECKOUT_LIST_TOOL_ID else "logical_path"
+    invocation = _invocation(adapter, arguments={key: "src/missing"}, call=1)
+    answer: dict[str, AgentJsonInput] = {"requested": "src/missing", "readable_prefixes": ["src"]}
+
+    def project(output: dict[str, AgentJsonInput]) -> IntegratedDataProvenance:
+        return _tool_result_provenance(
+            _base_provenance(),
+            _binding(adapter),
+            invocation,
+            _result(invocation, output),
+            adapter=adapter,
+        )
+
+    atoms = project({"unavailable": answer}).atoms
+    workspace = [a for a in atoms if a.source_kind is IntegratedDataSourceKind.WORKSPACE]
+    assert [a.source_binding for a in workspace] == [
+        checkout_tool_surface_resource(adapter.registration)
+    ]
+    assert "operation:unavailable" in workspace[0].freshness_bindings
+    assert "missing" not in repr(workspace)
+
+    for forged in (
+        {"unavailable": {**answer, "requested": "src/other"}},
+        {"unavailable": {**answer, "readable_prefixes": ["secret"]}},
+        {"unavailable": answer, "entries": []},
+        {"unavailable": "src/missing"},
+    ):
+        with pytest.raises(IntegratedAgentValidationError):
+            project(cast("dict[str, AgentJsonInput]", forged))
+
+
 def test_checkout_result_cannot_fall_back_to_generic_workspace_binding(
     tmp_path: Path,
 ) -> None:
@@ -351,3 +393,121 @@ def test_checkout_result_cannot_fall_back_to_generic_workspace_binding(
             _result(invocation, output),
             adapter=adapter,
         )
+
+
+_BEFORE = "sha256:" + "1" * 64
+_AFTER = "sha256:" + "2" * 64
+_PREPARATION = "sha256:" + "3" * 64
+
+
+def _patch_provenance(
+    tmp_path: Path,
+    *,
+    changed_output: dict[str, AgentJsonInput] | None = None,
+    changed_binding: dict[str, object] | None = None,
+) -> tuple[IntegratedDataProvenance, CheckoutPatchToolAdapter]:
+    checkout = _checkout(tmp_path)
+    registration = checkout.registration
+    adapter = CheckoutPatchToolAdapter(checkout, _CheckoutAuthorizer())
+    request = _request()
+    invocation = ToolInvocationRequest(
+        agent_id=request.agent_id,
+        run_id=request.run_id,
+        step_id=AgentStepId(UUID(int=31)),
+        call_id=ToolCallId(UUID(int=30)),
+        tool_id=CHECKOUT_PATCH_TOOL_ID,
+        arguments={"logical_path": "src/a.py", "base_content_digest": _BEFORE},
+        resolved_resource=checkout_tool_surface_resource(registration),
+        created_at=_NOW,
+        deadline=_NOW + timedelta(minutes=1),
+    )
+    output: dict[str, AgentJsonInput] = {
+        "workspace_id": str(registration.workspace_id),
+        "logical_path": "src/a.py",
+        "before_content_digest": _BEFORE,
+        "after_content_digest": _AFTER,
+        "preparation_digest": _PREPARATION,
+        "changed_line_count": 1,
+        "files_changed": 1,
+        "review_status": "approved",
+        "status": "applied",
+        **(changed_output or {}),
+    }
+    binding = IntegratedDownstreamBridgeBinding(
+        tool_id=CHECKOUT_PATCH_TOOL_ID,
+        boundary=IntegratedDownstreamBoundary.WORKSPACE,
+        binding_id=checkout_integrated_binding_id(registration),
+        action_family="workspace.patch",
+        generation=registration.generation,
+    )
+    if changed_binding is not None:
+        binding = replace(binding, **cast(Any, changed_binding))
+    result = ToolInvocationResult(
+        run_id=invocation.run_id,
+        step_id=invocation.step_id,
+        call_id=invocation.call_id,
+        tool_id=invocation.tool_id,
+        status=ToolResultStatus.SUCCEEDED,
+        output=output,
+        started_at=_NOW,
+        completed_at=_NOW,
+    )
+    inherited = IntegratedDataProvenance(
+        (
+            IntegratedDataProvenanceAtom(
+                source_kind=IntegratedDataSourceKind.USER_TASK,
+                source_binding="run:test",
+                freshness_bindings=("request:test",),
+            ),
+        )
+    )
+    return (
+        _tool_result_provenance(inherited, binding, invocation, result, adapter=adapter),
+        adapter,
+    )
+
+
+def test_applied_patch_result_has_exact_content_free_provenance(tmp_path: Path) -> None:
+    provenance, adapter = _patch_provenance(tmp_path)
+    (atom,) = (
+        item for item in provenance.atoms if item.source_kind is IntegratedDataSourceKind.WORKSPACE
+    )
+    assert atom.source_binding == checkout_path_resource(adapter.registration, "src/a.py")
+    assert {
+        "operation:patch",
+        "registration-generation:7",
+        f"before-content-digest:{_BEFORE}",
+        f"content-digest:{_AFTER}",
+        f"preparation-digest:{_PREPARATION}",
+    } <= set(atom.freshness_bindings)
+
+
+@pytest.mark.parametrize(
+    "changed_output",
+    [
+        {"workspace_id": str(UUID(int=9))},
+        {"logical_path": "src/b.py"},
+        {"before_content_digest": _AFTER},
+        {"after_content_digest": _BEFORE},
+        {"after_content_digest": "x"},
+        {"preparation_digest": "x"},
+        {"review_status": "pending"},
+        {"status": "skipped"},
+    ],
+)
+def test_changed_patch_result_is_rejected(
+    tmp_path: Path, changed_output: dict[str, AgentJsonInput]
+) -> None:
+    with pytest.raises(IntegratedAgentValidationError):
+        _patch_provenance(tmp_path, changed_output=changed_output)
+
+
+@pytest.mark.parametrize(
+    "changed_binding",
+    [{"generation": 8}, {"action_family": "workspace.read"}],
+)
+def test_changed_patch_binding_is_rejected(
+    tmp_path: Path, changed_binding: dict[str, object]
+) -> None:
+    with pytest.raises(IntegratedAgentValidationError):
+        _patch_provenance(tmp_path, changed_binding=changed_binding)

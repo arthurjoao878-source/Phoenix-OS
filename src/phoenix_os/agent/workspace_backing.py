@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -104,6 +105,20 @@ class WorkspaceBackingAdapter(Protocol):
     async def close(self) -> None: ...
 
 
+@runtime_checkable
+class ExclusiveWorkspaceBackingAdapter(Protocol):
+    """Create-only publication with synchronous ownership acknowledgement."""
+
+    async def create(
+        self,
+        key: WorkspaceBackingKey,
+        content: bytes,
+        *,
+        expected_digest: ArtifactDigest,
+        on_created: Callable[[], None],
+    ) -> None: ...
+
+
 def _validated_content(content: bytes, digest: ArtifactDigest) -> bytes:
     if not isinstance(content, bytes):
         raise TypeError("content must be bytes")
@@ -135,16 +150,40 @@ class InMemoryWorkspaceBackingAdapter:
         *,
         expected_digest: ArtifactDigest,
     ) -> None:
+        self._publish(key, content, expected_digest=expected_digest, on_created=None)
+
+    async def create(
+        self,
+        key: WorkspaceBackingKey,
+        content: bytes,
+        *,
+        expected_digest: ArtifactDigest,
+        on_created: Callable[[], None],
+    ) -> None:
+        if not callable(on_created):
+            raise TypeError("on_created must be callable")
+        self._publish(key, content, expected_digest=expected_digest, on_created=on_created)
+
+    def _publish(
+        self,
+        key: WorkspaceBackingKey,
+        content: bytes,
+        *,
+        expected_digest: ArtifactDigest,
+        on_created: Callable[[], None] | None,
+    ) -> None:
         self._ensure_open()
         if not isinstance(key, WorkspaceBackingKey):
             raise TypeError("key must be WorkspaceBackingKey")
         normalized = _validated_content(content, expected_digest)
         current = self._objects.get(key)
         if current is not None:
-            if current != normalized:
+            if on_created is not None or current != normalized:
                 raise AgentStateConflictError()
             return
         self._objects[key] = normalized
+        if on_created is not None:
+            on_created()
 
     async def read(
         self,
@@ -254,6 +293,28 @@ class LocalFilesystemWorkspaceBackingAdapter:
         *,
         expected_digest: ArtifactDigest,
     ) -> None:
+        self._publish(key, content, expected_digest=expected_digest, on_created=None)
+
+    async def create(
+        self,
+        key: WorkspaceBackingKey,
+        content: bytes,
+        *,
+        expected_digest: ArtifactDigest,
+        on_created: Callable[[], None],
+    ) -> None:
+        if not callable(on_created):
+            raise TypeError("on_created must be callable")
+        self._publish(key, content, expected_digest=expected_digest, on_created=on_created)
+
+    def _publish(
+        self,
+        key: WorkspaceBackingKey,
+        content: bytes,
+        *,
+        expected_digest: ArtifactDigest,
+        on_created: Callable[[], None] | None,
+    ) -> None:
         self._ensure_open()
         if not isinstance(key, WorkspaceBackingKey):
             raise TypeError("key must be WorkspaceBackingKey")
@@ -278,11 +339,15 @@ class LocalFilesystemWorkspaceBackingAdapter:
             try:
                 os.link(temp, target)
             except FileExistsError:
+                if on_created is not None:
+                    raise AgentStateConflictError() from None
                 existing = self._read_target_bytes(target)
                 if existing != normalized:
                     raise AgentStateConflictError() from None
                 return
 
+            if on_created is not None:
+                on_created()
             try:
                 temp.unlink()
             except OSError as exception:

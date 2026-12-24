@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4
+
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 
 
 def _freeze_services(value: Mapping[str, object]) -> Mapping[str, object]:
@@ -69,6 +71,37 @@ class LifecycleComponent(Protocol):
     def start(self, context: RuntimeContext) -> Awaitable[None]: ...
 
     def stop(self, context: RuntimeContext) -> Awaitable[None]: ...
+
+
+@runtime_checkable
+class ServiceDrainOwner(Protocol):
+    """Explicit declaration of runtime-owned service admission boundaries."""
+
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]: ...
+
+
+@runtime_checkable
+class ConstructionResourceOwner(Protocol):
+    """Opt-in ownership of resources acquired before lifecycle startup."""
+
+    @property
+    def construction_cleanup_pending(self) -> bool: ...
+
+
+@runtime_checkable
+class PartialStartupOwner(Protocol):
+    """Opt-in component that can retain resources after an unsuccessful start."""
+
+    @property
+    def startup_cleanup_pending(self) -> bool: ...
+
+
+@runtime_checkable
+class WorkerDrainComponent(Protocol):
+    """Opt-in two-phase drain for runtime-owned polling loops."""
+
+    def request_worker_drain(self) -> None: ...
+    def wait_worker_drained(self) -> Awaitable[None]: ...
 
 
 @dataclass(frozen=True, slots=True)

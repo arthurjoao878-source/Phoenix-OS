@@ -34,6 +34,7 @@ from phoenix_os.agent.checkout_authorization import (
 )
 from phoenix_os.agent.checkout_workspace import (
     MAX_CHECKOUT_TEXT_READ_BYTES,
+    CheckoutTargetUnavailableError,
     RegisteredDevelopmentCheckoutAdapter,
     checkout_path_resource,
 )
@@ -52,6 +53,7 @@ from phoenix_os.agent.contracts import (
 )
 from phoenix_os.agent.errors import (
     AgentAuthorizationRejectedError,
+    AgentError,
     ToolExecutionError,
 )
 from phoenix_os.agent.schemas import validate_tool_output
@@ -345,8 +347,10 @@ async def test_adapter_fails_closed_on_plain_path_resource_or_canonical_substitu
         checkout,
         arguments={"logical_path": "src/../src/readme.txt"},
     )
-    with pytest.raises(ToolExecutionError):
-        await adapter.invoke_with_context(noncanonical, context)
+    refused = await adapter.invoke_with_context(noncanonical, context)
+    assert refused.output == {
+        "unavailable": {"requested": "src/../src/readme.txt", "readable_prefixes": ("src",)}
+    }
 
     wrong_tool = _request(
         checkout,
@@ -358,6 +362,108 @@ async def test_adapter_fails_closed_on_plain_path_resource_or_canonical_substitu
 
     assert authorizer.list_calls == []
     assert authorizer.read_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_id", "requested", "authorized"),
+    [
+        (CHECKOUT_READ_TOOL_ID, "src/missing.txt", True),
+        (CHECKOUT_READ_TOOL_ID, "src/missing/readme.txt", True),
+        (CHECKOUT_READ_TOOL_ID, "src/folder", True),
+        (CHECKOUT_READ_TOOL_ID, "src/.git/config", None),
+        (CHECKOUT_READ_TOOL_ID, "secret/private.txt", False),
+        (CHECKOUT_READ_TOOL_ID, "src2/readme.txt", False),
+        (CHECKOUT_READ_TOOL_ID, "../secret/private.txt", False),
+        (CHECKOUT_READ_TOOL_ID, "c:/windows/win.ini", False),
+        (CHECKOUT_LIST_TOOL_ID, "src/missing", True),
+        (CHECKOUT_LIST_TOOL_ID, "src/readme.txt", True),
+        (CHECKOUT_LIST_TOOL_ID, "secret", False),
+        (CHECKOUT_LIST_TOOL_ID, ".", False),
+    ],
+)
+async def test_unusable_target_gets_one_uniform_answer(
+    tmp_path: Path, tool_id: ToolId, requested: str, authorized: bool | None
+) -> None:
+    checkout, root = _checkout(tmp_path)
+    (root / "src/folder").mkdir()
+    (root / "secret").mkdir()
+    (root / "secret/private.txt").write_bytes(b"private")
+    authorizer = _RecordingCheckoutAuthorizer()
+    adapter = CheckoutToolAdapter(checkout, authorizer, tool_id=tool_id)
+    key = "prefix" if tool_id == CHECKOUT_LIST_TOOL_ID else "logical_path"
+
+    result = await adapter.invoke_with_context(
+        _request(checkout, tool_id=tool_id, arguments={key: requested}), _context()
+    )
+
+    assert result.status is ToolResultStatus.SUCCEEDED
+    assert result.output == {"unavailable": {"requested": requested, "readable_prefixes": ("src",)}}
+    descriptor = next(item for item in checkout_tool_descriptors() if item.tool_id == tool_id)
+    validate_tool_output(descriptor.output_schema, result.output)
+    if authorized is not None:
+        assert bool(authorizer.read_calls or authorizer.list_calls) is authorized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [False, True])
+async def test_policy_denial_is_never_reported_as_an_unavailable_target(
+    tmp_path: Path, missing: bool
+) -> None:
+    checkout, _ = _checkout(tmp_path)
+    adapter = CheckoutToolAdapter(
+        checkout,
+        PolicyEngineCheckoutWorkspaceAuthorizer(PolicyEngine(())),
+        tool_id=CHECKOUT_READ_TOOL_ID,
+    )
+    path = "src/missing.txt" if missing else "src/readme.txt"
+    with pytest.raises(AgentAuthorizationRejectedError):
+        await adapter.invoke_with_context(
+            _request(checkout, arguments={"logical_path": path}), _context()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_lost_checkout_root_is_not_an_unavailable_target(
+    tmp_path: Path, replaced: bool
+) -> None:
+    checkout, root = _checkout(tmp_path)
+    root.rename(tmp_path / "moved")
+    if replaced:
+        root.mkdir()
+    adapter = CheckoutToolAdapter(
+        checkout, _RecordingCheckoutAuthorizer(), tool_id=CHECKOUT_READ_TOOL_ID
+    )
+    with pytest.raises(AgentError) as caught:
+        await adapter.invoke_with_context(_request(checkout), _context())
+    assert not isinstance(caught.value, CheckoutTargetUnavailableError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["src/missing.txt", "secret/private.txt"])
+async def test_unavailable_read_returns_its_unused_byte_permit(tmp_path: Path, path: str) -> None:
+    class Provider:
+        discarded = 0
+
+        def take_read_byte_limit(self, request: ToolInvocationRequest) -> int:
+            return 1024
+
+        def discard_read_byte_limit(self, request: ToolInvocationRequest) -> None:
+            self.discarded += 1
+
+    checkout, _ = _checkout(tmp_path)
+    provider = Provider()
+    adapter = CheckoutToolAdapter(
+        checkout,
+        _RecordingCheckoutAuthorizer(),
+        tool_id=CHECKOUT_READ_TOOL_ID,
+        read_byte_limit_provider=provider,
+    )
+    await adapter.invoke_with_context(
+        _request(checkout, arguments={"logical_path": path}), _context()
+    )
+    assert provider.discarded == 1
 
 
 @pytest.mark.asyncio

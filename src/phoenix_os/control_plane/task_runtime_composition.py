@@ -16,7 +16,14 @@ from phoenix_os.agent.checkout_agent_tools import (
     CHECKOUT_READ_TOOL_ID,
     CheckoutToolAdapter,
 )
-from phoenix_os.agent.durable_compatibility import DurableCompatibilityPolicy
+from phoenix_os.agent.checkout_read_context import (
+    CONTEXT_TRANSFORM_METADATA_KEY,
+    CONTEXT_TRANSFORM_VERSION,
+)
+from phoenix_os.agent.durable_compatibility import (
+    DurableCompatibilityPolicy,
+    require_exact_configuration_compatibility,
+)
 from phoenix_os.agent.durable_runtime import DurableAgentRuntimeStack
 from phoenix_os.agent.service import AgentService
 from phoenix_os.authority import AuthorityFreshnessValidator
@@ -193,6 +200,8 @@ def compose_server_owned_durable_integrated_task_resume_support(
 
     if not isinstance(owner, ServerOwnedDurableIntegratedTaskRuntime):
         raise TypeError("owner must be ServerOwnedDurableIntegratedTaskRuntime")
+    if owner.service.configuration.metadata.get(CONTEXT_TRANSFORM_METADATA_KEY) is not None:
+        raise IntegratedAgentConfigurationError()  # No experimental context resupply.
     if not isinstance(context, SecurityContext):
         raise TypeError("context must be SecurityContext")
     if not isinstance(probes, IntegratedDurableRecoveryLiveProbes):
@@ -292,6 +301,19 @@ def compose_server_owned_durable_integrated_task_runtime(
     if composition is not None and composition.profile != profile:
         raise IntegratedAgentConfigurationError()
 
+    read_context_utf8 = operator_profile is not None and operator_profile.read_context_utf8
+    marker = service.configuration.metadata.get(CONTEXT_TRANSFORM_METADATA_KEY)
+    if read_context_utf8:
+        if (
+            operator_profile is None
+            or marker != CONTEXT_TRANSFORM_VERSION
+            or operator_profile.allow_workspace_patch
+        ):
+            raise IntegratedAgentConfigurationError()
+        require_exact_configuration_compatibility(service.configuration, compatibility_policy)
+    elif marker is not None:
+        raise IntegratedAgentConfigurationError()
+
     catalog = IntegratedExecutionProfileCatalog((profile,))
     admission = IntegratedAgentAdmission(
         catalog,
@@ -313,6 +335,7 @@ def compose_server_owned_durable_integrated_task_runtime(
         root_provider=root_provider,
         owner_id=owner_id,
         lease_renewal_interval=lease_renewal_interval,
+        read_context_utf8=read_context_utf8,
         clock=clock,
     )
     planner: IntegratedPlanner | None = None

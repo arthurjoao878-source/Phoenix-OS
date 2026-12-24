@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import NoReturn
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -41,6 +42,7 @@ from phoenix_os.inbound_events.errors import (
 )
 from phoenix_os.observability import MetricKind, ObservabilityHub, Severity
 from phoenix_os.policy import SecurityContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 INBOUND_REDRIVE_PERMISSION = "inbound_event.dead_letter.redrive"
 DEFAULT_INBOUND_RECOVERY_BATCH_SIZE = 50
@@ -257,6 +259,7 @@ class InboundPublicationRecovery:
         self._observability = observability
         self._clock = resolved_clock
         self._closed = False
+        self._operations = ServiceOperationDrain(InboundRecoveryClosedError)
         self._redrives = 0
         self._redrive_denied = 0
         self._redrive_rejected = 0
@@ -284,70 +287,71 @@ class InboundPublicationRecovery:
     ) -> InboundRedriveResult:
         """Schedule one protected retry without rewriting stable identity or history."""
 
-        self._ensure_open()
-        if not isinstance(accepted_event_id, UUID):
-            raise TypeError("inbound accepted event id must be UUID")
-        if not isinstance(context, SecurityContext):
-            raise TypeError("inbound redrive context must be SecurityContext")
-        await self._authorize_redrive(context)
+        with self._operations.operation():
+            self._ensure_open()
+            if not isinstance(accepted_event_id, UUID):
+                raise TypeError("inbound accepted event id must be UUID")
+            if not isinstance(context, SecurityContext):
+                raise TypeError("inbound redrive context must be SecurityContext")
+            await self._authorize_redrive(context)
 
-        current = await self._events.get(accepted_event_id)
-        if current is None:
-            raise InboundEventNotFoundError("inbound accepted event was not found")
-        if (
-            current.status is not InboundPublicationStatus.DEAD_LETTER
-            or current.completed_attempts >= MAX_INBOUND_PUBLICATION_ATTEMPTS
-        ):
-            await self._reject_redrive("event_not_eligible")
+            current = await self._events.get(accepted_event_id)
+            if current is None:
+                raise InboundEventNotFoundError("inbound accepted event was not found")
+            if (
+                current.status is not InboundPublicationStatus.DEAD_LETTER
+                or current.completed_attempts >= MAX_INBOUND_PUBLICATION_ATTEMPTS
+            ):
+                await self._reject_redrive("event_not_eligible")
 
-        source = await self._sources.get(current.source_id)
-        if source is None:
-            await self._reject_redrive("source_missing")
-        if not source.accepting:
-            await self._reject_redrive("source_inactive")
+            source = await self._sources.get(current.source_id)
+            if source is None:
+                await self._reject_redrive("source_missing")
+            if not source.accepting:
+                await self._reject_redrive("source_inactive")
 
-        now = self._now()
-        requested = (
-            now
-            if scheduled_at is None
-            else _as_utc(
-                scheduled_at,
-                "inbound redrive schedule",
+            now = self._now()
+            requested = (
+                now
+                if scheduled_at is None
+                else _as_utc(
+                    scheduled_at,
+                    "inbound redrive schedule",
+                )
             )
-        )
-        last_attempt = current.attempts[-1]
-        minimum = max(current.updated_at, last_attempt.finished_at) + timedelta(microseconds=1)
-        updated_at = max(now, current.updated_at)
-        next_attempt_at = max(now, requested, minimum, updated_at)
+            last_attempt = current.attempts[-1]
+            minimum = max(current.updated_at, last_attempt.finished_at) + timedelta(microseconds=1)
+            updated_at = max(now, current.updated_at)
+            next_attempt_at = max(now, requested, minimum, updated_at)
 
-        replacement = replace(
-            current,
-            status=InboundPublicationStatus.RETRYING,
-            updated_at=updated_at,
-            current_attempt=None,
-            publishing_at=None,
-            next_attempt_at=next_attempt_at,
-            terminal_at=None,
-            revision=current.revision + 1,
-        )
-        try:
-            replacement = await self._events.replace(
-                replacement,
-                expected_revision=current.revision,
+            replacement = replace(
+                current,
+                status=InboundPublicationStatus.RETRYING,
+                updated_at=updated_at,
+                current_attempt=None,
+                publishing_at=None,
+                next_attempt_at=next_attempt_at,
+                terminal_at=None,
+                revision=current.revision + 1,
             )
-        except InboundEventConflictError:
-            await self._increment(conflicts=1)
-            raise
+            try:
+                replacement = await self._events.replace(
+                    replacement,
+                    expected_revision=current.revision,
+                )
+            except InboundEventConflictError:
+                await self._increment(conflicts=1)
+                raise
 
-        await self._increment(redrives=1)
-        await self._signal_redrive(replacement, source, context)
-        return InboundRedriveResult(
-            accepted_event_id=replacement.id,
-            status=replacement.status,
-            completed_attempts=replacement.completed_attempts,
-            next_attempt_at=next_attempt_at,
-            revision=replacement.revision,
-        )
+            await self._increment(redrives=1)
+            await self._signal_redrive(replacement, source, context)
+            return InboundRedriveResult(
+                accepted_event_id=replacement.id,
+                status=replacement.status,
+                completed_attempts=replacement.completed_attempts,
+                next_attempt_at=next_attempt_at,
+                revision=replacement.revision,
+            )
 
     async def recover_publishing(
         self,
@@ -356,22 +360,23 @@ class InboundPublicationRecovery:
     ) -> InboundRecoveryBatch:
         """Recover one bounded deterministic batch left in publishing state."""
 
-        self._ensure_open()
-        resolved_limit = DEFAULT_INBOUND_RECOVERY_BATCH_SIZE if limit is None else limit
-        if type(resolved_limit) is not int:
-            raise TypeError("inbound recovery limit must be an integer")
-        if not 1 <= resolved_limit <= MAX_INBOUND_RECOVERY_BATCH_SIZE:
-            raise ValueError("inbound recovery limit is outside supported bounds")
+        with self._operations.operation():
+            self._ensure_open()
+            resolved_limit = DEFAULT_INBOUND_RECOVERY_BATCH_SIZE if limit is None else limit
+            if type(resolved_limit) is not int:
+                raise TypeError("inbound recovery limit must be an integer")
+            if not 1 <= resolved_limit <= MAX_INBOUND_RECOVERY_BATCH_SIZE:
+                raise ValueError("inbound recovery limit is outside supported bounds")
 
-        interrupted = await self._interrupted_events(resolved_limit)
-        results: list[InboundRecoveryResult] = []
-        for event in interrupted:
-            results.append(await self._recover_one(event.id))
-        await self._increment(
-            recovery_batches=1,
-            recovered=len(results),
-        )
-        return InboundRecoveryBatch(tuple(results))
+            interrupted = await self._interrupted_events(resolved_limit)
+            results: list[InboundRecoveryResult] = []
+            for event in interrupted:
+                results.append(await self._recover_one(event.id))
+            await self._increment(
+                recovery_batches=1,
+                recovered=len(results),
+            )
+            return InboundRecoveryBatch(tuple(results))
 
     async def maintain(
         self,
@@ -380,12 +385,13 @@ class InboundPublicationRecovery:
     ) -> InboundMaintenanceBatch:
         """Recover interrupted work and prune expired replay evidence."""
 
-        recovery = await self.recover_publishing(limit=limit)
-        pruned = await self._replay.prune_expired(now=self._now())
-        if pruned:
-            await self._increment(replay_pruned=pruned)
-            await self._signal_replay_pruned(pruned)
-        return InboundMaintenanceBatch(recovery, pruned)
+        with self._operations.operation():
+            recovery = await self.recover_publishing(limit=limit)
+            pruned = await self._replay.prune_expired(now=self._now())
+            if pruned:
+                await self._increment(replay_pruned=pruned)
+                await self._signal_replay_pruned(pruned)
+            return InboundMaintenanceBatch(recovery, pruned)
 
     async def snapshot(self) -> InboundRecoverySnapshot:
         async with self._lock:
@@ -406,6 +412,9 @@ class InboundPublicationRecovery:
             )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 
@@ -778,6 +787,9 @@ class InboundRecoveryWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._tick_operations = ServiceOperationDrain(InboundRecoveryStateError)
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
 
     @property
     def state(self) -> InboundRecoveryRuntimeState:
@@ -798,44 +810,110 @@ class InboundRecoveryWorker:
                 name="phoenix-inbound-event-recovery",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations,)
+
+    def request_worker_drain(self) -> None:
+        """Seal tick admission without closing dependencies."""
+        if self.state is InboundRecoveryRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundRecoveryStateError("cannot drain worker from an owned operation")
+        if self._state is InboundRecoveryRuntimeState.STOPPED:
+            return
+        self._state = InboundRecoveryRuntimeState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        """Wait for the owned loop and admitted tick, preserving both on cancellation."""
+        if self.state is InboundRecoveryRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundRecoveryStateError("cannot wait for own worker drain")
+        if self._state is InboundRecoveryRuntimeState.STOPPED:
+            return
+        if self._state is not InboundRecoveryRuntimeState.STOPPING:
+            raise InboundRecoveryStateError("worker drain must be requested first")
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "worker loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "worker loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object = None) -> None:
         del context
-        async with self._state_lock:
-            if self._state is InboundRecoveryRuntimeState.STOPPED:
-                return
-            if self._state not in {
-                InboundRecoveryRuntimeState.CREATED,
-                InboundRecoveryRuntimeState.RUNNING,
-            }:
-                raise InboundRecoveryStateError(
-                    f"cannot stop inbound recovery worker from {self._state.value}"
-                )
-            self._state = InboundRecoveryRuntimeState.STOPPING
-            self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = InboundRecoveryRuntimeState.STOPPED
+        if self.state is InboundRecoveryRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise InboundRecoveryStateError("cannot stop worker from an owned operation")
+        async with self._stop_lock:
+            async with self._state_lock:
+                if self._state is InboundRecoveryRuntimeState.STOPPED:
+                    return
+                self._state = InboundRecoveryRuntimeState.STOPPING
+                self._stop_requested.set()
+                task = self._task
+            if task is not None:
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if task.cancelled():
+                        raise ShutdownUnconfirmedError(
+                            "worker loop cancelled without drain confirmation"
+                        ) from exc
+                    raise
+                except Exception as exc:
+                    raise ShutdownUnconfirmedError(
+                        "worker loop failed before drain confirmation"
+                    ) from exc
+            async with self._tick_lock:
+                async with self._state_lock:
+                    self._task = None
+                    self._state = InboundRecoveryRuntimeState.STOPPED
 
     async def run_once(self) -> InboundMaintenanceBatch:
         if self._state is not InboundRecoveryRuntimeState.RUNNING:
             raise InboundRecoveryStateError(f"cannot run inbound recovery from {self._state.value}")
         async with self._tick_lock:
-            self._ticks += 1
-            try:
-                batch = await self._recovery.maintain()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return InboundMaintenanceBatch(InboundRecoveryBatch(()), 0)
-            self._recovered += batch.recovery.considered
-            self._replay_pruned += batch.replay_pruned
-            self._last_error = None
-            return batch
+            if self._state is not InboundRecoveryRuntimeState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return InboundMaintenanceBatch(InboundRecoveryBatch(()), 0)
+                raise InboundRecoveryStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    try:
+                        batch = await self._recovery.maintain()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return InboundMaintenanceBatch(InboundRecoveryBatch(()), 0)
+                    self._recovered += batch.recovery.considered
+                    self._replay_pruned += batch.replay_pruned
+                    self._last_error = None
+                    return batch
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> InboundRecoveryWorkerSnapshot:
         async with self._state_lock:

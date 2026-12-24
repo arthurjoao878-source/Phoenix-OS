@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
+from phoenix_os._core_operation_drain import CoreOperationDrain
 from phoenix_os.agent.errors import (
     AgentAuthorizationRejectedError,
     AgentCancelledError,
@@ -39,6 +40,7 @@ from phoenix_os.events import EventBus
 from phoenix_os.observability import MetricKind, ObservabilityHub, Severity
 from phoenix_os.policy import SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 WORKSPACE_OBSERVER_QUEUE_CAPACITY = 256
 WORKSPACE_OBSERVER_SHUTDOWN_TIMEOUT = timedelta(seconds=5)
@@ -249,6 +251,14 @@ class ContentFreeAgentWorkspaceObserver:
         self._worker: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
+        self._closing = False
+        self._cancel_requested = False
+        self._close_lock = asyncio.Lock()
+        self._delivery_lineage = CoreOperationDrain()
+
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._closed
 
     @property
     def closed(self) -> bool:
@@ -265,7 +275,7 @@ class ContentFreeAgentWorkspaceObserver:
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
-        if self._closed:
+        if self._closed or self._closing:
             raise AgentServiceUnavailableError()
         if self._started:
             return
@@ -299,69 +309,59 @@ class ContentFreeAgentWorkspaceObserver:
             pass
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._started = False
+        if self._delivery_lineage.has_active_lineage() or asyncio.current_task() is self._worker:
+            raise ShutdownUnconfirmedError("cannot close observer from owned delivery")
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closing = True
+            self._started = False
+            worker = self._worker
+            if worker is None:
+                self._drop_queued()
+                self._closed = True
+                return
 
-        worker = self._worker
-        self._worker = None
-        if worker is None:
-            self._drop_queued()
-            return
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + WORKSPACE_OBSERVER_SHUTDOWN_TIMEOUT.total_seconds()
-        join_task = asyncio.create_task(
-            self._queue.join(),
-            name="phoenix-agent-workspace-observer-drain",
-        )
-        try:
-            done, _pending = await asyncio.wait(
-                {join_task},
-                timeout=max(0.0, deadline - loop.time()),
-            )
-        except asyncio.CancelledError:
-            join_task.cancel()
-            join_task.add_done_callback(_consume_observer_join_result)
-            worker.cancel()
-            worker.add_done_callback(_consume_observer_worker_result)
-            self._drop_queued()
-            raise
-
-        if join_task in done:
-            _consume_observer_join_result(join_task)
-        else:
-            join_task.cancel()
-            join_task.add_done_callback(_consume_observer_join_result)
-
-        worker.cancel()
-        try:
-            await asyncio.wait(
-                {worker},
-                timeout=max(0.0, deadline - loop.time()),
-            )
-        except asyncio.CancelledError:
-            worker.add_done_callback(_consume_observer_worker_result)
-            self._drop_queued()
-            raise
-        if worker.done():
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + WORKSPACE_OBSERVER_SHUTDOWN_TIMEOUT.total_seconds()
+            try:
+                if not self._cancel_requested and not worker.done():
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await self._queue.join()
+                    except TimeoutError:
+                        pass
+                self._request_worker_cancel(worker)
+                self._drop_queued()
+                await asyncio.wait({worker}, timeout=max(0.0, deadline - loop.time()))
+            except asyncio.CancelledError:
+                self._request_worker_cancel(worker)
+                self._drop_queued()
+                raise
+            if not worker.done():
+                raise ShutdownUnconfirmedError("workspace observer delivery still active")
             _consume_observer_worker_result(worker)
-        else:
-            worker.add_done_callback(_consume_observer_worker_result)
-        self._drop_queued()
+            self._worker = None
+            self._closed = True
+
+    def _request_worker_cancel(self, worker: asyncio.Task[None]) -> None:
+        if not self._cancel_requested:
+            self._cancel_requested = True
+            if not worker.done():
+                worker.cancel()
 
     async def _worker_loop(self) -> None:
         while True:
             item = await self._queue.get()
             try:
-                await self._deliver(item)
+                with self._delivery_lineage.lineage_scope():
+                    await self._deliver(item)
             finally:
                 self._queue.task_done()
             # close() stops admission before draining. If cancellation is suppressed
             # by a downstream observer dependency, a worker that eventually returns
             # must not park forever on another queue.get() after shutdown.
-            if self._closed and self._queue.empty():
+            if self._closing and self._queue.empty():
                 return
 
     async def _deliver(self, item: _QueuedObservation) -> None:
@@ -539,15 +539,6 @@ def _observation_severity(outcome: AgentWorkspaceOperationOutcome) -> Severity:
 
 
 def _consume_observer_worker_result(task: asyncio.Task[None]) -> None:
-    try:
-        task.result()
-    except asyncio.CancelledError:
-        pass
-    except Exception:
-        pass
-
-
-def _consume_observer_join_result(task: asyncio.Task[None]) -> None:
     try:
         task.result()
     except asyncio.CancelledError:

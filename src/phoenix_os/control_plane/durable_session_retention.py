@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.control_plane.durable_session_contracts import (
     MAX_DURABLE_SESSION_CAPACITY,
     MAX_DURABLE_SESSION_PAGE_SIZE,
@@ -23,6 +24,7 @@ from phoenix_os.control_plane.errors import (
     ControlPlaneDurableSessionRetentionWorkerStateError,
 )
 from phoenix_os.events import BusClosedError, EventBus
+from phoenix_os.runtime.errors import RuntimeStateError, ShutdownUnconfirmedError
 
 type ControlPlaneDurableSessionRetentionClock = Callable[[], datetime]
 
@@ -135,6 +137,7 @@ class ControlPlaneDurableSessionRetentionService:
     ) -> None:
         if not callable(clock):
             raise TypeError("durable session retention clock must be callable")
+        self._operations = ServiceOperationDrain(RuntimeStateError)
         self._repository = repository
         self._events = events
         self._clock = clock
@@ -145,47 +148,48 @@ class ControlPlaneDurableSessionRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneDurableSessionRetentionPlan:
-        created_at = self._now(now)
-        records = await self._scan(policy.max_scan)
-        terminal = [record for record in records if record.status.terminal]
-        standalone = [
-            record
-            for record in terminal
-            if record.predecessor_session_id is None and record.successor_session_id is None
-        ]
-        protected_lineage = len(terminal) - len(standalone)
-        standalone.sort(key=_oldest_terminal_key)
-        selected: dict[UUID, ControlPlaneDurableSessionRecord] = {}
-        if policy.max_age is not None:
-            cutoff = created_at - policy.max_age
-            for record in standalone:
-                assert record.terminated_at is not None
-                if record.terminated_at <= cutoff:
-                    selected[record.id] = record
-        if policy.max_terminal_entries is not None:
-            overflow = max(0, len(terminal) - policy.max_terminal_entries)
-            for record in standalone:
-                if overflow <= 0:
-                    break
-                if record.id not in selected:
-                    selected[record.id] = record
-                overflow -= 1
-        ordered = sorted(selected.values(), key=_oldest_terminal_key)[: policy.batch_size]
-        return ControlPlaneDurableSessionRetentionPlan(
-            created_at=created_at,
-            scanned=len(records),
-            terminal=len(terminal),
-            protected_lineage=protected_lineage,
-            candidates=tuple(
-                ControlPlaneDurableSessionRetentionCandidate(
-                    session_id=record.id,
-                    expected_revision=record.revision,
-                    terminated_at=_required_terminated_at(record),
-                    status=record.status,
-                )
-                for record in ordered
-            ),
-        )
+        with self._operations.operation():
+            created_at = self._now(now)
+            records = await self._scan(policy.max_scan)
+            terminal = [record for record in records if record.status.terminal]
+            standalone = [
+                record
+                for record in terminal
+                if record.predecessor_session_id is None and record.successor_session_id is None
+            ]
+            protected_lineage = len(terminal) - len(standalone)
+            standalone.sort(key=_oldest_terminal_key)
+            selected: dict[UUID, ControlPlaneDurableSessionRecord] = {}
+            if policy.max_age is not None:
+                cutoff = created_at - policy.max_age
+                for record in standalone:
+                    assert record.terminated_at is not None
+                    if record.terminated_at <= cutoff:
+                        selected[record.id] = record
+            if policy.max_terminal_entries is not None:
+                overflow = max(0, len(terminal) - policy.max_terminal_entries)
+                for record in standalone:
+                    if overflow <= 0:
+                        break
+                    if record.id not in selected:
+                        selected[record.id] = record
+                    overflow -= 1
+            ordered = sorted(selected.values(), key=_oldest_terminal_key)[: policy.batch_size]
+            return ControlPlaneDurableSessionRetentionPlan(
+                created_at=created_at,
+                scanned=len(records),
+                terminal=len(terminal),
+                protected_lineage=protected_lineage,
+                candidates=tuple(
+                    ControlPlaneDurableSessionRetentionCandidate(
+                        session_id=record.id,
+                        expected_revision=record.revision,
+                        terminated_at=_required_terminated_at(record),
+                        status=record.status,
+                    )
+                    for record in ordered
+                ),
+            )
 
     async def apply(
         self,
@@ -193,35 +197,36 @@ class ControlPlaneDurableSessionRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneDurableSessionRetentionResult:
-        completed_at = self._now(now)
-        deleted = conflicts = failures = 0
-        for candidate in plan.candidates:
-            try:
-                await self._repository.delete_terminal(
-                    candidate.session_id,
-                    expected_revision=candidate.expected_revision,
-                )
-            except (
-                ControlPlaneDurableSessionConflictError,
-                ControlPlaneDurableSessionNotFoundError,
-            ):
-                conflicts += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                failures += 1
-            else:
-                deleted += 1
-        result = ControlPlaneDurableSessionRetentionResult(
-            planned=len(plan.candidates),
-            deleted=deleted,
-            conflicts=conflicts,
-            failures=failures,
-            protected_lineage=plan.protected_lineage,
-            completed_at=completed_at,
-        )
-        await self._safe_emit(result)
-        return result
+        with self._operations.operation():
+            completed_at = self._now(now)
+            deleted = conflicts = failures = 0
+            for candidate in plan.candidates:
+                try:
+                    await self._repository.delete_terminal(
+                        candidate.session_id,
+                        expected_revision=candidate.expected_revision,
+                    )
+                except (
+                    ControlPlaneDurableSessionConflictError,
+                    ControlPlaneDurableSessionNotFoundError,
+                ):
+                    conflicts += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    failures += 1
+                else:
+                    deleted += 1
+            result = ControlPlaneDurableSessionRetentionResult(
+                planned=len(plan.candidates),
+                deleted=deleted,
+                conflicts=conflicts,
+                failures=failures,
+                protected_lineage=plan.protected_lineage,
+                completed_at=completed_at,
+            )
+            await self._safe_emit(result)
+            return result
 
     async def run(
         self,
@@ -229,8 +234,9 @@ class ControlPlaneDurableSessionRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneDurableSessionRetentionResult:
-        plan = await self.plan(policy, now=now)
-        return await self.apply(plan, now=now)
+        with self._operations.operation():
+            plan = await self.plan(policy, now=now)
+            return await self.apply(plan, now=now)
 
     async def _scan(self, maximum: int) -> tuple[ControlPlaneDurableSessionRecord, ...]:
         records: list[ControlPlaneDurableSessionRecord] = []
@@ -350,6 +356,11 @@ class ControlPlaneDurableSessionRetentionWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
+        self._tick_operations = ServiceOperationDrain(
+            ControlPlaneDurableSessionRetentionWorkerStateError
+        )
 
     @property
     def state(self) -> ControlPlaneDurableSessionRetentionWorkerState:
@@ -368,23 +379,60 @@ class ControlPlaneDurableSessionRetentionWorker:
                 name="phoenix-durable-session-retention",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations, self._service._operations)
+
+    def _require_drain_caller(self) -> None:
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise ControlPlaneDurableSessionRetentionWorkerStateError(
+                "cannot drain worker from owned operation"
+            )
+
+    def request_worker_drain(self) -> None:
+        if self.state is ControlPlaneDurableSessionRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        self._state = ControlPlaneDurableSessionRetentionWorkerState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        if self.state is ControlPlaneDurableSessionRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        if self._state is not ControlPlaneDurableSessionRetentionWorkerState.STOPPING:
+            raise ControlPlaneDurableSessionRetentionWorkerStateError(
+                "worker drain must be requested first"
+            )
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "maintenance loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "maintenance loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object = None) -> None:
         del context
-        async with self._state_lock:
-            if self._state is ControlPlaneDurableSessionRetentionWorkerState.STOPPED:
-                return
-            if self._state in {
-                ControlPlaneDurableSessionRetentionWorkerState.CREATED,
-                ControlPlaneDurableSessionRetentionWorkerState.RUNNING,
-            }:
-                self._state = ControlPlaneDurableSessionRetentionWorkerState.STOPPING
-                self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = ControlPlaneDurableSessionRetentionWorkerState.STOPPED
+        if self.state is ControlPlaneDurableSessionRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        async with self._stop_lock:
+            self.request_worker_drain()
+            await self.wait_worker_drained()
+            async with self._state_lock:
+                self._task = None
+                self._state = ControlPlaneDurableSessionRetentionWorkerState.STOPPED
 
     async def run_once(
         self,
@@ -399,30 +447,48 @@ class ControlPlaneDurableSessionRetentionWorker:
         if tick_at.tzinfo is None:
             raise ValueError("durable session retention tick must be timezone-aware")
         async with self._tick_lock:
-            self._ticks += 1
-            self._last_tick_at = tick_at
-            try:
-                result = await self._service.run(self._policy, now=tick_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return ControlPlaneDurableSessionRetentionResult(
-                    planned=0,
-                    deleted=0,
-                    conflicts=0,
-                    failures=0,
-                    protected_lineage=0,
-                    completed_at=tick_at,
+            if self._state is not ControlPlaneDurableSessionRetentionWorkerState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return ControlPlaneDurableSessionRetentionResult(
+                        planned=0,
+                        deleted=0,
+                        conflicts=0,
+                        failures=0,
+                        protected_lineage=0,
+                        completed_at=tick_at,
+                    )
+                raise ControlPlaneDurableSessionRetentionWorkerStateError(
+                    "worker tick admission sealed"
                 )
-            self._planned += result.planned
-            self._deleted += result.deleted
-            self._conflicts += result.conflicts
-            self._failures += result.failures
-            self._protected_lineage += result.protected_lineage
-            self._last_error = None
-            return result
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    self._last_tick_at = tick_at
+                    try:
+                        result = await self._service.run(self._policy, now=tick_at)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return ControlPlaneDurableSessionRetentionResult(
+                            planned=0,
+                            deleted=0,
+                            conflicts=0,
+                            failures=0,
+                            protected_lineage=0,
+                            completed_at=tick_at,
+                        )
+                    self._planned += result.planned
+                    self._deleted += result.deleted
+                    self._conflicts += result.conflicts
+                    self._failures += result.failures
+                    self._protected_lineage += result.protected_lineage
+                    self._last_error = None
+                    return result
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> ControlPlaneDurableSessionRetentionWorkerSnapshot:
         async with self._state_lock:

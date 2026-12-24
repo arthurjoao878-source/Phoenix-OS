@@ -69,13 +69,19 @@ remain responsible for `CapabilityContext` construction.
    2. await `component.start(context)`;
    3. mark the component active;
    4. emit `runtime.component.started`.
-4. Transition to `running`.
-5. Emit `runtime.started`.
+4. Emit the legacy `runtime.started` notification while still `starting`, with
+   `startup_confirmation_pending: true`. It is not an admission acknowledgement.
+5. Transition to `running` only after the notification returns.
 
-A startup exception or deadline triggers best-effort rollback of active components in reverse
-order. Successful rollback removes the component from the active set. Rollback failures are
-captured in `RuntimeStartError` or `RuntimeDeadlineExceededError`. The Runtime enters `failed` and
-may then be stopped to retry remaining cleanup.
+A startup exception, cancellation or deadline transitions to `failed` before rollback.
+An opt-in partial startup owner remains active when its cleanup is pending. Construction-resource owners are included in reverse-order cleanup even when their start hook was never called. This also applies to stopping a created runtime. Ordinary legacy components still require successful startup or explicit partial-start ownership before cleanup. The Runtime
+seals worker and shared root admission, drains admitted work and attempts rollback in
+reverse order. A separate cooperative rollback budget defaults to five seconds and can
+be configured through `start(rollback_deadline=...)` as a finite positive number.
+Successful rollback removes the component from the active set. Expired cleanup or
+unconfirmed closure preserves remaining active components for a later stop. Rollback
+failures are retained in the structured startup/deadline errors; cancellation propagates.
+No detached cleanup task is created by this budget.
 
 ## Request admission and draining
 
@@ -89,9 +95,15 @@ propagate through the Kernel and decrements the in-flight count in all cases.
 
 ## Shutdown lifecycle
 
-1. Transition to `stopping` and reject new requests.
-2. Emit `runtime.stopping`.
-3. Drain requests already in flight.
+1. Transition to `stopping` and reject new requests. Request tick admission closure
+   from every opt-in active worker and seal the shared root admission boundary before
+   awaiting drain or publishing the stopping notification.
+2. Emit `runtime.stopping` if the Event Bus remains available.
+3. Drain admitted requests, opted-in workers and shared operations. Same-task
+   cross-resource continuations remain admitted. Explicit structured publication batches
+   count their child operations; arbitrary descendants do not inherit admission.
+   Quiesce capability invocation before component teardown, retaining registration
+   cleanup and lifecycle event publication by the transition owner.
 4. For every active component in reverse startup order:
    1. emit `runtime.component.stopping`;
    2. await `component.stop(context)`;
@@ -99,9 +111,38 @@ propagate through the Kernel and decrements the in-flight count in all cases.
    4. emit `runtime.component.stopped`.
 5. If any component failed, enter `failed`, emit `runtime.stop.failed`, and raise one aggregate
    `RuntimeStopError`. Successfully stopped components are not retried.
-6. Close the Capability Registry.
-7. Transition to `stopped` and emit `runtime.stopped`.
-8. Close the Event Bus last so all preceding lifecycle facts remain observable.
+6. Close the Capability Registry and confirm its closed state.
+7. Emit the legacy `runtime.stopped` notification while still `stopping`, with
+   `core_closure_pending: true`. This notification is not a shutdown acknowledgement.
+8. Close the Event Bus and confirm its closed state.
+9. Only then transition to `stopped` and set the final shutdown timestamp. Consumers requiring
+   confirmation must await `stop()` or inspect the confirmed Runtime state.
+
+A shutdown deadline includes waiting for the transition lock and the cooperative shutdown
+operations. Expiry or cancellation while waiting for that lock does not change the state of
+another caller's transition. Failure diagnostics are best effort and use at most one second
+or the remaining deadline, subject to cooperative cancellation. These bounds cannot interrupt
+synchronous blocking or non-cooperative hooks. Startup and shutdown verify the
+monotonic deadline between lifecycle operations and before confirming success,
+even if a hook suppresses timeout cancellation or blocks the event loop until
+after the deadline. Deadlines must be finite positive numbers, not booleans.
+Runtime-bound command and durable-session maintenance services also register
+operation admission, including direct recovery and retention plan/apply/run calls. The shared admission boundary counts operations on the event loop, not arbitrary
+detached work. Root admission is sealed before waiting for existing requests and workers. A request
+holds its own shared operation admission until Kernel handling returns. Only explicitly
+registered structured batch children receive child operation admission; arbitrary child
+tasks do not inherit it. Opt-in services and workers declare their operation drains
+at composition. Standalone inbound and webhook owners establish local coordinated
+service drains when started outside the Runtime. Direct repository/transport access
+and unregistered components are not comprehensively tracked.
+Runtime ownership is exclusive and bound resources cannot be closed by unrelated
+callers. Start/stop from an active owned request, provider, handler or the same
+transition task is rejected rather than waiting on itself. A descendant task inheriting a still-active request, core operation or lifecycle scope
+cannot call start/stop on that same runtime. This conservative denial prevents common
+ancestor/descendant wait cycles without granting inherited operation admission. Once the
+ancestor scope ends, its marker no longer blocks lifecycle calls. Unrelated tasks,
+explicitly replaced contexts, arbitrary dependency cycles, non-cooperative callbacks
+and detached work are not comprehensively tracked by these in-process checks.
 
 A later `stop()` call may retry only components that remained active after failure. Successful
 start and stop calls are idempotent under concurrent callers.
@@ -126,8 +167,9 @@ restart after `stopped` or `failed`.
 
 - Component implementation messages are not copied into the public error message.
 - Structured failure objects retain the original exception for trusted diagnostics.
-- Startup failure performs reverse-order rollback before returning control.
-- Normal shutdown attempts all active components even if one stop hook fails.
+- Startup failure attempts bounded, reverse-order rollback before returning control.
+- Normal shutdown attempts remaining active components after ordinary stop failures,
+  but stops dependency teardown on an unconfirmed shutdown.
 - Lifecycle deadlines become `RuntimeDeadlineExceededError`.
 - Caller cancellation remains `asyncio.CancelledError` and leaves the Runtime in `failed` so cleanup
   can be retried.
@@ -144,7 +186,8 @@ and causation ID, and is included in every payload. Component events include `co
 - Core services and custom services are immutable and uniquely named.
 - Components start in registration order and stop in reverse order.
 - Startup failure rolls back previously started components.
-- Stop failure does not prevent remaining components from being attempted.
+- Ordinary stop failure does not prevent remaining components from being attempted;
+  unconfirmed shutdown preserves lower dependencies.
 - New requests are rejected during shutdown while in-flight work drains.
 - Concurrent start and stop calls are idempotent after successful transitions.
 - Deadlines and cancellation preserve retryable cleanup state.

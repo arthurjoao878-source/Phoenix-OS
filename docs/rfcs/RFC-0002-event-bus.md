@@ -44,6 +44,21 @@ before invocation so nested publication cannot call it twice.
 A synchronous handler is permitted for lightweight adapter compatibility; asynchronous
 handlers are awaited. Publishers must not use handlers for unbounded work.
 
+## Closing and runtime ownership
+
+Standalone close seals publication and rejects new subscription mutations, then waits for
+already admitted publications to return (including their awaited handlers). Cancellation
+does not reopen admission; another close can finish the drain. The closed flag becomes true
+only after drain and handler removal. Reentrant close from an active publication is rejected.
+
+For a runtime-owned bus, the runtime coordinates admission with the Capability Registry.
+During shared drain, only continuations on an already admitted task and event publication
+by the lifecycle transition owner are allowed. New root operations on other tasks fail
+with the closed-domain error even while the bus remains not yet closed. Child tasks do not
+inherit admission. External callers must stop the owning runtime rather than close its
+bound bus directly; close remains idempotent after confirmed closure. This boundary does
+not track detached tasks or interrupt synchronous or non-cooperative handlers.
+
 ## Errors and cancellation
 
 Ordinary handler exceptions are captured and subsequent handlers still run.

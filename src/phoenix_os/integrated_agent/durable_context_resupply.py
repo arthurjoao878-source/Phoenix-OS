@@ -37,12 +37,14 @@ from phoenix_os.agent.durable_status_lookup import (
 )
 from phoenix_os.agent.errors import AgentStateConflictError
 from phoenix_os.integrated_agent.contracts import (
+    IntegratedDataProvenance,
     IntegratedOrchestrationPhase,
     IntegratedWaitingReason,
 )
 from phoenix_os.integrated_agent.durable_projection import (
     RFC0036_DURABLE_METADATA_PREFIX,
     decode_integrated_durable_projection,
+    integrated_data_flow_context_digest,
     merge_integrated_durable_projection,
 )
 from phoenix_os.integrated_agent.durable_recovery import (
@@ -153,8 +155,14 @@ class IntegratedDurableContextResupplyCoordinator:
         lease: DurableLease,
         now: datetime,
         clock: Callable[[], datetime] | None = None,
+        restart_provenance: IntegratedDataProvenance | None = None,
     ) -> CheckpointEnvelope:
-        """Persist the resupply pause using one caller-owned current fenced lease."""
+        """Persist the resupply pause using one caller-owned current fenced lease.
+
+        ``restart_provenance`` records that the continuation starts again from the exact
+        task alone. Everything the model saw or proposed before is dropped, so an answer
+        that was recorded but never acted on may be discarded as well.
+        """
 
         self._ensure_open()
         if not isinstance(run_id, DurableAgentRunId):
@@ -165,6 +173,10 @@ class IntegratedDurableContextResupplyCoordinator:
             raise AgentStateConflictError()
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable or None")
+        if restart_provenance is not None and not isinstance(
+            restart_provenance, IntegratedDataProvenance
+        ):
+            raise TypeError("restart_provenance must be IntegratedDataProvenance or None")
         _require_timezone_aware(now)
         selected_clock: Callable[[], datetime] = (lambda: now) if clock is None else clock
 
@@ -200,6 +212,8 @@ class IntegratedDurableContextResupplyCoordinator:
             source_projection = previous_projection
             target_step_id = previous.step_id
         elif _is_safe_cancelled_model_attempt(current, projection.waiting_reason):
+            pass
+        elif restart_provenance is not None and is_unacted_model_proposal(current):
             pass
         else:
             point, disposition = classify_recovery_checkpoint(current, now=now)
@@ -239,6 +253,11 @@ class IntegratedDurableContextResupplyCoordinator:
             current_agent_step_id=target_step_id,
             current_attempt_id=None,
         )
+        if restart_provenance is not None:
+            waiting_projection = replace(
+                waiting_projection,
+                data_flow_context_digest=integrated_data_flow_context_digest(restart_provenance),
+            )
         unreserved = {
             key: value
             for key, value in current.metadata.metadata.items()
@@ -294,6 +313,22 @@ class IntegratedDurableContextResupplyCoordinator:
     def _ensure_open(self) -> None:
         if self._closed:
             raise RuntimeError("integrated context-resupply coordinator is closed")
+
+
+def is_unacted_model_proposal(checkpoint: CheckpointEnvelope) -> bool:
+    """Return whether one model answer is recorded while no tool attempt followed it."""
+
+    attempt = checkpoint.metadata.active_attempt
+    return (
+        checkpoint.status is DurableRunStatus.ACTIVE
+        and checkpoint.metadata.next_operation is CheckpointNextOperation.VALIDATE_PROPOSAL
+        and attempt is not None
+        and attempt.kind is ExecutionAttemptKind.MODEL_TURN
+        and attempt.status is ExecutionAttemptStatus.SUCCEEDED
+        and attempt.agent_run_id == checkpoint.agent_run_id
+        and checkpoint.step_id is not None
+        and attempt.step_id == checkpoint.step_id
+    )
 
 
 def _is_safe_cancelled_model_attempt(

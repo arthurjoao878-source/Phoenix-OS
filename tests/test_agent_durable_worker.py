@@ -47,6 +47,7 @@ from phoenix_os.agent.durable_worker import (
     DurableRecoveryWorkerState,
 )
 from phoenix_os.agent.errors import AgentCodecError, AgentStateConflictError
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 NOW = datetime(2026, 7, 31, 22, tzinfo=UTC)
 DIGEST = CheckpointDigest("a" * 64)
@@ -731,10 +732,12 @@ async def test_coordinator_close_failure_still_leaves_worker_closed() -> None:
     worker, _store, _coordinator = _worker(coordinator=coordinator)
     await worker.start()
 
-    with pytest.raises(RuntimeError, match="close failed"):
+    with pytest.raises(ShutdownUnconfirmedError):
         await worker.close()
 
-    assert worker.state is DurableRecoveryWorkerState.CLOSED
+    assert worker.state is DurableRecoveryWorkerState.CLOSING
+    with pytest.raises(ShutdownUnconfirmedError):
+        await worker.close()
 
 
 @pytest.mark.asyncio

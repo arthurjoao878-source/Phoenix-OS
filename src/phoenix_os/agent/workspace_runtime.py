@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import Protocol, runtime_checkable
 
+from phoenix_os._core_operation_drain import CoreOperationDrain
 from phoenix_os.agent.errors import (
     AgentCodecError,
     AgentError,
@@ -19,8 +22,10 @@ from phoenix_os.agent.workspace_contracts import (
     WorkspaceLimits,
     WorkspaceNamespace,
     WorkspaceRecoverySnapshot,
+    _workspace_quarantined,
 )
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 MAX_WORKSPACE_RUNTIME_OPERATION_TIMEOUT = timedelta(minutes=5)
 
@@ -152,17 +157,45 @@ class AgentWorkspaceRuntimeOwner:
         self._store = store
         self._started = False
         self._closed = False
+        self._closing = False
+        self._start_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
+        self._lineage = CoreOperationDrain()
+        self._recovery_task: asyncio.Task[WorkspaceRecoverySnapshot] | None = None
+        self._close_task: asyncio.Task[None] | None = None
+        self._cancel_requested: set[asyncio.Task[object]] = set()
         self._last_recovery: WorkspaceRecoverySnapshot | None = None
         self._cleanup_cursor: str | None = None
         self._cleanup_task: asyncio.Task[tuple[str | None, int, int]] | None = None
 
     @property
+    def quarantined(self) -> bool:
+        return _workspace_quarantined(self._store)
+
+    @property
     def running(self) -> bool:
-        return self._started and not self._closed
+        return self._started and not self._closed and not _workspace_quarantined(self._store)
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._closed
+
+    @property
+    def startup_cleanup_pending(self) -> bool:
+        return not self._closed
+
+    async def _owned_call[T](self, action: Callable[[], Awaitable[T]]) -> T:
+        with self._lineage.lineage_scope():
+            return await action()
+
+    def _cancel_once(self, task: asyncio.Task[object]) -> None:
+        if not task.done() and task not in self._cancel_requested:
+            self._cancel_requested.add(task)
+            task.cancel()
 
     @property
     def last_recovery(self) -> WorkspaceRecoverySnapshot | None:
@@ -171,20 +204,27 @@ class AgentWorkspaceRuntimeOwner:
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
-        if self._closed or self._store.closed:
-            raise AgentServiceUnavailableError()
-        if self._started:
-            return
-        try:
-            recovery = await self.recover_once()
-        except asyncio.CancelledError:
-            await self.close()
-            raise
-        except Exception:
-            await self.close()
-            raise
-        self._last_recovery = recovery
-        self._started = True
+        async with self._start_lock:
+            if (
+                self._closed
+                or self._closing
+                or self._store.closed
+                or _workspace_quarantined(self._store)
+            ):
+                raise AgentServiceUnavailableError()
+            if self._started:
+                return
+            try:
+                recovery = await self.recover_once()
+            except (asyncio.CancelledError, Exception):
+                try:
+                    await self.close()
+                except ShutdownUnconfirmedError:
+                    # The startup exception remains primary. Runtime retains this owner.
+                    pass
+                raise
+            self._last_recovery = recovery
+            self._started = True
 
     async def stop(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
@@ -192,36 +232,51 @@ class AgentWorkspaceRuntimeOwner:
         await self.close()
 
     async def recover_once(self) -> WorkspaceRecoverySnapshot:
-        if self._closed or self._store.closed:
+        if (
+            self._closed
+            or self._closing
+            or self._store.closed
+            or _workspace_quarantined(self._store)
+        ):
+            raise AgentServiceUnavailableError()
+        existing = self._recovery_task
+        if existing is not None:
+            if not existing.done():
+                raise AgentServiceUnavailableError()
+            _consume_recovery_task_result(existing)
+            self._cancel_requested.discard(existing)
+            self._recovery_task = None
+        if self._cleanup_task is not None and not self._cleanup_task.done():
             raise AgentServiceUnavailableError()
 
         task = asyncio.create_task(
-            self._store.recover(
-                namespace=self._configuration.namespace,
-                max_scopes=self._configuration.max_scopes_per_recovery,
-                max_records=self._configuration.max_records_per_recovery,
+            self._owned_call(
+                partial(
+                    self._store.recover,
+                    namespace=self._configuration.namespace,
+                    max_scopes=self._configuration.max_scopes_per_recovery,
+                    max_records=self._configuration.max_records_per_recovery,
+                )
             ),
             name="phoenix-agent-workspace-recovery",
         )
+        self._recovery_task = task
+        task.add_done_callback(_consume_recovery_task_result)
         try:
             done, pending = await asyncio.wait(
-                {task},
-                timeout=self._configuration.operation_timeout.total_seconds(),
+                {task}, timeout=self._configuration.operation_timeout.total_seconds()
             )
         except asyncio.CancelledError:
-            task.cancel()
-            task.add_done_callback(_consume_recovery_task_result)
+            self._cancel_once(task)
             raise
-
-        if pending:
-            task.cancel()
-            task.add_done_callback(_consume_recovery_task_result)
+        if pending or task not in done:
+            self._cancel_once(task)
             raise AgentServiceUnavailableError()
-        if task not in done:
-            task.cancel()
-            task.add_done_callback(_consume_recovery_task_result)
+        if self._recovery_task is task:
+            self._recovery_task = None
+        self._cancel_requested.discard(task)
+        if self._closing:
             raise AgentServiceUnavailableError()
-
         try:
             snapshot = task.result()
         except asyncio.CancelledError:
@@ -230,12 +285,22 @@ class AgentWorkspaceRuntimeOwner:
             raise
         except Exception:
             raise AgentServiceUnavailableError() from None
+        if _workspace_quarantined(self._store):
+            raise AgentServiceUnavailableError()
         return self._validate_recovery_snapshot(snapshot)
 
     async def cleanup_once(self) -> int:
         """Process at most one deterministic bounded page of expired records."""
 
-        if self._closed or self._store.closed or not self._started:
+        if (
+            self._closed
+            or self._closing
+            or self._store.closed
+            or _workspace_quarantined(self._store)
+            or not self._started
+        ):
+            raise AgentServiceUnavailableError()
+        if self._recovery_task is not None and not self._recovery_task.done():
             raise AgentServiceUnavailableError()
         store = self._store
         if not isinstance(store, _WorkspaceMaintainableStore):
@@ -246,33 +311,40 @@ class AgentWorkspaceRuntimeOwner:
             if not existing_task.done():
                 raise AgentServiceUnavailableError()
             _consume_cleanup_task_result(existing_task)
+            self._cancel_requested.discard(existing_task)
             self._cleanup_task = None
 
         task = asyncio.create_task(
-            store.cleanup_expired_batch(
-                namespace=self._configuration.namespace,
-                after=self._cleanup_cursor,
-                max_records=self._configuration.max_cleanup_records_per_cycle,
+            self._owned_call(
+                partial(
+                    store.cleanup_expired_batch,
+                    namespace=self._configuration.namespace,
+                    after=self._cleanup_cursor,
+                    max_records=self._configuration.max_cleanup_records_per_cycle,
+                )
             ),
             name="phoenix-agent-workspace-cleanup",
         )
         self._cleanup_task = task
+        task.add_done_callback(_consume_cleanup_task_result)
         try:
             done, pending = await asyncio.wait(
                 {task},
                 timeout=self._configuration.operation_timeout.total_seconds(),
             )
         except asyncio.CancelledError:
-            task.cancel()
-            task.add_done_callback(_consume_cleanup_task_result)
+            self._cancel_once(task)
             raise
 
         if pending or task not in done:
-            task.cancel()
-            task.add_done_callback(_consume_cleanup_task_result)
+            self._cancel_once(task)
             raise AgentServiceUnavailableError()
 
-        self._cleanup_task = None
+        if self._cleanup_task is task:
+            self._cleanup_task = None
+        self._cancel_requested.discard(task)
+        if self._closing:
+            raise AgentServiceUnavailableError()
         try:
             result = task.result()
         except asyncio.CancelledError:
@@ -313,6 +385,8 @@ class AgentWorkspaceRuntimeOwner:
         if page_is_full != (next_cursor is not None):
             raise AgentCodecError("workspace cleanup evidence is invalid")
 
+        if _workspace_quarantined(self._store):
+            raise AgentServiceUnavailableError()
         self._cleanup_cursor = next_cursor
         return cleaned
 
@@ -338,48 +412,47 @@ class AgentWorkspaceRuntimeOwner:
         return snapshot
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-
-        cleanup_task = self._cleanup_task
-        self._cleanup_task = None
-        if cleanup_task is not None:
-            cleanup_task.cancel()
-            if cleanup_task.done():
-                _consume_cleanup_task_result(cleanup_task)
-            else:
-                try:
-                    cleanup_done, cleanup_pending = await asyncio.wait(
-                        {cleanup_task},
-                        timeout=self._configuration.operation_timeout.total_seconds(),
-                    )
-                except asyncio.CancelledError:
-                    cleanup_task.add_done_callback(_consume_cleanup_task_result)
-                    raise
-
-                if cleanup_pending or cleanup_task not in cleanup_done:
-                    cleanup_task.add_done_callback(_consume_cleanup_task_result)
-                else:
-                    _consume_cleanup_task_result(cleanup_task)
-
-        task = asyncio.create_task(
-            self._store.close(),
-            name="phoenix-agent-workspace-close",
-        )
-        try:
-            done, pending = await asyncio.wait(
-                {task},
-                timeout=self._configuration.operation_timeout.total_seconds(),
-            )
-        except asyncio.CancelledError:
-            task.cancel()
-            task.add_done_callback(_consume_close_task_result)
-            raise
-
-        if pending or task not in done:
-            task.cancel()
-            task.add_done_callback(_consume_close_task_result)
-            return
-
-        _consume_close_task_result(task)
+        if self._lineage.has_active_lineage():
+            raise ShutdownUnconfirmedError("cannot close workspace owner from owned work")
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closing = True
+            self._started = False
+            tasks = {task for task in (self._recovery_task, self._cleanup_task) if task is not None}
+            for task in tasks:
+                self._cancel_once(task)
+            if tasks:
+                _, pending = await asyncio.wait(
+                    tasks, timeout=self._configuration.operation_timeout.total_seconds()
+                )
+                if pending:
+                    raise ShutdownUnconfirmedError("workspace maintenance still active")
+            self._recovery_task = None
+            self._cleanup_task = None
+            self._cancel_requested.difference_update(tasks)
+            if self._close_task is None:
+                self._close_task = asyncio.create_task(
+                    self._owned_call(self._store.close), name="phoenix-agent-workspace-close"
+                )
+                self._close_task.add_done_callback(_consume_close_task_result)
+            close_task = self._close_task
+            try:
+                _, pending_close = await asyncio.wait(
+                    {close_task}, timeout=self._configuration.operation_timeout.total_seconds()
+                )
+            except asyncio.CancelledError:
+                self._cancel_once(close_task)
+                raise
+            if pending_close:
+                self._cancel_once(close_task)
+                raise ShutdownUnconfirmedError("workspace store closure still active")
+            self._close_task = None
+            self._cancel_requested.discard(close_task)
+            try:
+                close_task.result()
+                if not self._store.closed:
+                    raise ShutdownUnconfirmedError("workspace store closure unconfirmed")
+            except (asyncio.CancelledError, Exception):
+                raise ShutdownUnconfirmedError("workspace store closure unconfirmed") from None
+            self._closed = True

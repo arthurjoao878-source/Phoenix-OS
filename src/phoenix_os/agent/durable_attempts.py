@@ -25,6 +25,7 @@ from phoenix_os.agent.durable_contracts import (
     ExecutionAttemptStatus,
     IndeterminateReason,
 )
+from phoenix_os.agent.durable_lease import DurableLeaseManager
 from phoenix_os.agent.durable_metadata import (
     DurableCheckpointMetadataProjector,
     project_durable_checkpoint_metadata,
@@ -165,6 +166,7 @@ class StoreBackedDurableExecutionAttemptRecorder(DurableExecutionAttemptRecorder
         self,
         *,
         store: DurableRunStore,
+        lease_manager: DurableLeaseManager | None = None,
         attempt_id_factory: Callable[[], ExecutionAttemptId] = ExecutionAttemptId,
         checkpoint_id_factory: Callable[[], CheckpointId] = CheckpointId,
         metadata_projector: DurableCheckpointMetadataProjector | None = None,
@@ -186,7 +188,14 @@ class StoreBackedDurableExecutionAttemptRecorder(DurableExecutionAttemptRecorder
         )
         if not isinstance(selected_fault_injector, ReliabilityFaultInjector):
             raise TypeError("fault_injector must implement ReliabilityFaultInjector")
+        if lease_manager is not None and not isinstance(lease_manager, DurableLeaseManager):
+            raise TypeError("lease_manager must implement DurableLeaseManager")
+        bound_lease_manager = getattr(store, "lease_manager", None)
+        if lease_manager is not None and bound_lease_manager is not None:
+            if lease_manager is not bound_lease_manager:
+                raise ValueError("lease_manager must match the durable store lease manager")
         self._store = store
+        self._lease_manager = lease_manager
         self._attempt_id_factory = attempt_id_factory
         self._checkpoint_id_factory = checkpoint_id_factory
         self._metadata_projector = metadata_projector
@@ -578,8 +587,15 @@ class StoreBackedDurableExecutionAttemptRecorder(DurableExecutionAttemptRecorder
         if not isinstance(lease, DurableLease):
             raise TypeError("lease must be DurableLease")
         _require_timezone_aware(now, label="now")
-        if lease.run_id != run_id or not lease.active_at(now):
+        if lease.run_id != run_id:
             raise AgentStateConflictError()
+        # Renewals keep the fenced identity but replace its time window.
+        # The store still atomically revalidates the lease on append.
+        if self._lease_manager is None:
+            if not lease.active_at(now):
+                raise AgentStateConflictError()
+        else:
+            await self._lease_manager.require_current(lease, now=now)
 
         current = await self._store.get_current(run_id)
         if current is None:

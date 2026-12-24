@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain, SubsystemServiceDrain
 from phoenix_os.audit import AuditLedger
 from phoenix_os.events import EventBus
 from phoenix_os.observability import ObservabilityHub
 from phoenix_os.policy import PrincipalType, SecurityContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 from phoenix_os.secrets import SecretsManager
 from phoenix_os.webhooks.contracts import (
     WebhookDeliveryRepository,
@@ -105,6 +107,9 @@ class WebhookDispatcherWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._tick_operations = ServiceOperationDrain(WebhookRuntimeStateError)
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
 
     @property
     def state(self) -> WebhookRuntimeState:
@@ -125,26 +130,83 @@ class WebhookDispatcherWorker:
                 name="phoenix-webhook-dispatcher",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations,)
+
+    def request_worker_drain(self) -> None:
+        """Seal tick admission without closing dependencies."""
+        if self.state is WebhookRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise WebhookRuntimeStateError("cannot drain worker from an owned operation")
+        if self._state is WebhookRuntimeState.STOPPED:
+            return
+        self._state = WebhookRuntimeState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        """Wait for the owned loop and admitted tick, preserving both on cancellation."""
+        if self.state is WebhookRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise WebhookRuntimeStateError("cannot wait for own worker drain")
+        if self._state is WebhookRuntimeState.STOPPED:
+            return
+        if self._state is not WebhookRuntimeState.STOPPING:
+            raise WebhookRuntimeStateError("worker drain must be requested first")
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "worker loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "worker loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object = None) -> None:
         del context
-        async with self._state_lock:
-            if self._state is WebhookRuntimeState.STOPPED:
-                return
-            if self._state not in {
-                WebhookRuntimeState.CREATED,
-                WebhookRuntimeState.RUNNING,
-            }:
-                raise WebhookRuntimeStateError(
-                    f"cannot stop webhook dispatcher worker from {self._state.value}"
-                )
-            self._state = WebhookRuntimeState.STOPPING
-            self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = WebhookRuntimeState.STOPPED
+        if self.state is WebhookRuntimeState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise WebhookRuntimeStateError("cannot stop worker from an owned operation")
+        async with self._stop_lock:
+            async with self._state_lock:
+                if self._state is WebhookRuntimeState.STOPPED:
+                    return
+                self._state = WebhookRuntimeState.STOPPING
+                self._stop_requested.set()
+                task = self._task
+            if task is not None:
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if task.cancelled():
+                        raise ShutdownUnconfirmedError(
+                            "worker loop cancelled without drain confirmation"
+                        ) from exc
+                    raise
+                except Exception as exc:
+                    raise ShutdownUnconfirmedError(
+                        "worker loop failed before drain confirmation"
+                    ) from exc
+            async with self._tick_lock:
+                async with self._state_lock:
+                    self._task = None
+                    self._state = WebhookRuntimeState.STOPPED
 
     async def run_once(self) -> WebhookDispatchBatch:
         if self._state is not WebhookRuntimeState.RUNNING:
@@ -152,18 +214,27 @@ class WebhookDispatcherWorker:
                 f"cannot run webhook dispatcher from {self._state.value}"
             )
         async with self._tick_lock:
-            self._ticks += 1
-            try:
-                batch = await self._dispatcher.dispatch_due()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return WebhookDispatchBatch(())
-            self._considered += batch.considered
-            self._last_error = None
-            return batch
+            if self._state is not WebhookRuntimeState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return WebhookDispatchBatch(())
+                raise WebhookRuntimeStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    try:
+                        batch = await self._dispatcher.dispatch_due()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return WebhookDispatchBatch(())
+                    self._considered += batch.considered
+                    self._last_error = None
+                    return batch
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> WebhookDispatcherWorkerSnapshot:
         async with self._state_lock:
@@ -255,14 +326,36 @@ class WebhookRuntimeOwner:
         self._recovered_deliveries = 0
         self._recovery_batches = 0
         self._resources_closed = False
+        self._confirmed_closures: set[str] = set()
+        self._close_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
+        self._subsystem_drain = SubsystemServiceDrain(
+            self.owned_operation_drains(), WebhookRuntimeStateError
+        )
 
     @property
     def state(self) -> WebhookRuntimeState:
         return self._state
 
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._resources_closed
+
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (
+            self._dispatcher._operations,
+            self._recovery._operations,
+            self._manager._operations,
+            self._scheduler._operations,
+        )
+
+    @property
+    def startup_cleanup_pending(self) -> bool:
+        return self._state is WebhookRuntimeState.FAILED and not self._resources_closed
+
     async def start(self, context: object = None) -> None:
         del context
+        self._subsystem_drain.ensure_bound()
         async with self._state_lock:
             if self._state is not WebhookRuntimeState.CREATED:
                 raise WebhookRuntimeStateError(
@@ -281,13 +374,17 @@ class WebhookRuntimeOwner:
                 self._recovered_deliveries += batch.considered
                 if batch.considered < self._recovery_batch_size:
                     break
-        except BaseException:
+        except asyncio.CancelledError:
+            # The caller retains ownership of cleanup; do not detach it.
+            self._state = WebhookRuntimeState.FAILED
+            raise
+        except Exception:
+            self._state = WebhookRuntimeState.FAILED
             try:
-                await asyncio.shield(self._close_resources())
-            except BaseException:
+                await self._close_resources()
+            except Exception:
+                # Preserve the startup error. Pending cleanup is observable.
                 pass
-            async with self._state_lock:
-                self._state = WebhookRuntimeState.FAILED
             raise
 
         async with self._state_lock:
@@ -295,6 +392,8 @@ class WebhookRuntimeOwner:
 
     async def stop(self, context: object = None) -> None:
         del context
+        if not self._resources_closed:
+            self._subsystem_drain.require_shutdown_caller()
         async with self._state_lock:
             if self._state is WebhookRuntimeState.STOPPED:
                 return
@@ -328,40 +427,89 @@ class WebhookRuntimeOwner:
             )
 
     async def _close_resources(self) -> None:
-        if self._resources_closed:
-            return
-        self._resources_closed = True
-        first_error: Exception | None = None
-
-        async def close_async(
-            operation: Callable[[], Awaitable[None]],
-        ) -> None:
-            nonlocal first_error
-            try:
-                await operation()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                if first_error is None:
-                    first_error = exception
-
-        await close_async(self._dispatcher.close)
-        await close_async(self._manager.close)
-        await close_async(self._recovery.close)
-        await close_async(self._scheduler.close)
-        await close_async(self._registry.close)
-
-        try:
-            self._transport.close()
-        except Exception as exception:
-            if first_error is None:
-                first_error = exception
-
-        await close_async(self._deliveries.close)
-        await close_async(self._subscriptions.close)
-
-        if first_error is not None:
-            raise RuntimeError("webhook runtime resource shutdown failed") from first_error
+        # Never report closure on entry. Preserve confirmed progress and stop
+        # at the first unresolved dependency. A retry resumes at that step.
+        async with self._close_lock:
+            if self._resources_closed:
+                return
+            async with self._subsystem_drain.shutdown():
+                if "dispatcher" not in self._confirmed_closures:
+                    try:
+                        await self._dispatcher.close()
+                        if not self._dispatcher.closed:
+                            raise ShutdownUnconfirmedError("dispatcher closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("dispatcher closure unconfirmed") from exc
+                    self._confirmed_closures.add("dispatcher")
+                if "manager" not in self._confirmed_closures:
+                    try:
+                        await self._manager.close()
+                        if not self._manager.closed:
+                            raise ShutdownUnconfirmedError("manager closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("manager closure unconfirmed") from exc
+                    self._confirmed_closures.add("manager")
+                if "recovery" not in self._confirmed_closures:
+                    try:
+                        await self._recovery.close()
+                        if not self._recovery.closed:
+                            raise ShutdownUnconfirmedError("recovery closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("recovery closure unconfirmed") from exc
+                    self._confirmed_closures.add("recovery")
+                if "scheduler" not in self._confirmed_closures:
+                    try:
+                        await self._scheduler.close()
+                        if not self._scheduler.closed:
+                            raise ShutdownUnconfirmedError("scheduler closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("scheduler closure unconfirmed") from exc
+                    self._confirmed_closures.add("scheduler")
+                if "registry" not in self._confirmed_closures:
+                    try:
+                        await self._registry.close()
+                        if not self._registry.closed:
+                            raise ShutdownUnconfirmedError("registry closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("registry closure unconfirmed") from exc
+                    self._confirmed_closures.add("registry")
+                if "transport" not in self._confirmed_closures:
+                    try:
+                        self._transport.close()
+                        if not self._transport.closed:
+                            raise ShutdownUnconfirmedError("transport closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("transport closure unconfirmed") from exc
+                    self._confirmed_closures.add("transport")
+                if "deliveries" not in self._confirmed_closures:
+                    try:
+                        await self._deliveries.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("deliveries closure unconfirmed") from exc
+                    self._confirmed_closures.add("deliveries")
+                if "subscriptions" not in self._confirmed_closures:
+                    try:
+                        await self._subscriptions.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("subscriptions closure unconfirmed") from exc
+                    self._confirmed_closures.add("subscriptions")
+                self._resources_closed = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.control_plane.errors import (
     ControlPlaneCommandJournalConflictError,
     ControlPlaneCommandJournalNotFoundError,
@@ -23,6 +24,7 @@ from phoenix_os.control_plane.journal_contracts import (
     ControlPlaneCommandJournalStatus,
 )
 from phoenix_os.events import BusClosedError, EventBus
+from phoenix_os.runtime.errors import RuntimeStateError, ShutdownUnconfirmedError
 
 type ControlPlaneCommandRetentionClock = Callable[[], datetime]
 
@@ -136,6 +138,7 @@ class ControlPlaneCommandRetentionService:
     ) -> None:
         if not callable(clock):
             raise TypeError("retention clock must be callable")
+        self._operations = ServiceOperationDrain(RuntimeStateError)
         self._repository = repository
         self._events = events
         self._clock = clock
@@ -146,50 +149,51 @@ class ControlPlaneCommandRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneCommandRetentionPlan:
-        generated_at = self._now(now)
-        records = await self._scan(policy.max_scan)
-        terminal = tuple(item for item in records if item.status.terminal)
-        ordered = tuple(
-            sorted(
-                terminal,
-                key=lambda item: (
-                    item.completed_at or item.updated_at,
-                    item.command_id.hex,
-                ),
+        with self._operations.operation():
+            generated_at = self._now(now)
+            records = await self._scan(policy.max_scan)
+            terminal = tuple(item for item in records if item.status.terminal)
+            ordered = tuple(
+                sorted(
+                    terminal,
+                    key=lambda item: (
+                        item.completed_at or item.updated_at,
+                        item.command_id.hex,
+                    ),
+                )
             )
-        )
-        selected: dict[UUID, ControlPlaneCommandJournalRecord] = {}
-        if policy.max_age is not None:
-            cutoff = generated_at - policy.max_age
-            for item in ordered:
-                completed_at = item.completed_at
-                if completed_at is not None and completed_at <= cutoff:
+            selected: dict[UUID, ControlPlaneCommandJournalRecord] = {}
+            if policy.max_age is not None:
+                cutoff = generated_at - policy.max_age
+                for item in ordered:
+                    completed_at = item.completed_at
+                    if completed_at is not None and completed_at <= cutoff:
+                        selected[item.command_id] = item
+            if policy.max_terminal_entries is not None:
+                excess = max(0, len(ordered) - policy.max_terminal_entries)
+                for item in ordered[:excess]:
                     selected[item.command_id] = item
-        if policy.max_terminal_entries is not None:
-            excess = max(0, len(ordered) - policy.max_terminal_entries)
-            for item in ordered[:excess]:
-                selected[item.command_id] = item
-        candidates = tuple(
-            ControlPlaneCommandRetentionCandidate(
-                command_id=item.command_id,
-                expected_revision=item.revision,
-                completed_at=item.completed_at or item.updated_at,
-                status=item.status,
+            candidates = tuple(
+                ControlPlaneCommandRetentionCandidate(
+                    command_id=item.command_id,
+                    expected_revision=item.revision,
+                    completed_at=item.completed_at or item.updated_at,
+                    status=item.status,
+                )
+                for item in sorted(
+                    selected.values(),
+                    key=lambda value: (
+                        value.completed_at or value.updated_at,
+                        value.command_id.hex,
+                    ),
+                )[: policy.batch_size]
             )
-            for item in sorted(
-                selected.values(),
-                key=lambda value: (
-                    value.completed_at or value.updated_at,
-                    value.command_id.hex,
-                ),
-            )[: policy.batch_size]
-        )
-        return ControlPlaneCommandRetentionPlan(
-            generated_at=generated_at,
-            scanned=len(records),
-            terminal=len(terminal),
-            candidates=candidates,
-        )
+            return ControlPlaneCommandRetentionPlan(
+                generated_at=generated_at,
+                scanned=len(records),
+                terminal=len(terminal),
+                candidates=candidates,
+            )
 
     async def apply(
         self,
@@ -197,36 +201,37 @@ class ControlPlaneCommandRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneCommandRetentionResult:
-        completed_at = self._now(now)
-        deleted = 0
-        conflicts = 0
-        failures = 0
-        for candidate in plan.candidates:
-            try:
-                await self._repository.delete_terminal(
-                    candidate.command_id,
-                    expected_revision=candidate.expected_revision,
-                )
-            except (
-                ControlPlaneCommandJournalConflictError,
-                ControlPlaneCommandJournalNotFoundError,
-            ):
-                conflicts += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                failures += 1
-            else:
-                deleted += 1
-        result = ControlPlaneCommandRetentionResult(
-            planned=len(plan.candidates),
-            deleted=deleted,
-            conflicts=conflicts,
-            failures=failures,
-            completed_at=completed_at,
-        )
-        await self._safe_emit(result)
-        return result
+        with self._operations.operation():
+            completed_at = self._now(now)
+            deleted = 0
+            conflicts = 0
+            failures = 0
+            for candidate in plan.candidates:
+                try:
+                    await self._repository.delete_terminal(
+                        candidate.command_id,
+                        expected_revision=candidate.expected_revision,
+                    )
+                except (
+                    ControlPlaneCommandJournalConflictError,
+                    ControlPlaneCommandJournalNotFoundError,
+                ):
+                    conflicts += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    failures += 1
+                else:
+                    deleted += 1
+            result = ControlPlaneCommandRetentionResult(
+                planned=len(plan.candidates),
+                deleted=deleted,
+                conflicts=conflicts,
+                failures=failures,
+                completed_at=completed_at,
+            )
+            await self._safe_emit(result)
+            return result
 
     async def run(
         self,
@@ -234,8 +239,9 @@ class ControlPlaneCommandRetentionService:
         *,
         now: datetime | None = None,
     ) -> ControlPlaneCommandRetentionResult:
-        plan = await self.plan(policy, now=now)
-        return await self.apply(plan, now=now)
+        with self._operations.operation():
+            plan = await self.plan(policy, now=now)
+            return await self.apply(plan, now=now)
 
     async def _scan(self, maximum: int) -> tuple[ControlPlaneCommandJournalRecord, ...]:
         records: list[ControlPlaneCommandJournalRecord] = []
@@ -356,6 +362,9 @@ class ControlPlaneCommandRetentionWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
+        self._tick_operations = ServiceOperationDrain(ControlPlaneCommandRetentionWorkerStateError)
 
     @property
     def state(self) -> ControlPlaneCommandRetentionWorkerState:
@@ -374,22 +383,60 @@ class ControlPlaneCommandRetentionWorker:
                 name=f"phoenix-command-retention:{self._worker}",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations, self._service._operations)
+
+    def _require_drain_caller(self) -> None:
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise ControlPlaneCommandRetentionWorkerStateError(
+                "cannot drain worker from owned operation"
+            )
+
+    def request_worker_drain(self) -> None:
+        if self.state is ControlPlaneCommandRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        self._state = ControlPlaneCommandRetentionWorkerState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        if self.state is ControlPlaneCommandRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        if self._state is not ControlPlaneCommandRetentionWorkerState.STOPPING:
+            raise ControlPlaneCommandRetentionWorkerStateError(
+                "worker drain must be requested first"
+            )
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "maintenance loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "maintenance loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object) -> None:
         del context
-        async with self._state_lock:
-            if self._state is ControlPlaneCommandRetentionWorkerState.STOPPED:
-                return
-            if self._state is ControlPlaneCommandRetentionWorkerState.CREATED:
-                self._state = ControlPlaneCommandRetentionWorkerState.STOPPING
-            elif self._state is ControlPlaneCommandRetentionWorkerState.RUNNING:
-                self._state = ControlPlaneCommandRetentionWorkerState.STOPPING
-                self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = ControlPlaneCommandRetentionWorkerState.STOPPED
+        if self.state is ControlPlaneCommandRetentionWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        async with self._stop_lock:
+            self.request_worker_drain()
+            await self.wait_worker_drained()
+            async with self._state_lock:
+                self._task = None
+                self._state = ControlPlaneCommandRetentionWorkerState.STOPPED
 
     async def run_once(
         self,
@@ -404,28 +451,39 @@ class ControlPlaneCommandRetentionWorker:
         if tick_at.tzinfo is None:
             raise ValueError("now must be timezone-aware")
         async with self._tick_lock:
-            self._ticks += 1
-            self._last_tick_at = tick_at
-            try:
-                result = await self._service.run(self._policy, now=tick_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return ControlPlaneCommandRetentionResult(
-                    planned=0,
-                    deleted=0,
-                    conflicts=0,
-                    failures=0,
-                    completed_at=tick_at,
-                )
-            self._planned += result.planned
-            self._deleted += result.deleted
-            self._conflicts += result.conflicts
-            self._failures += result.failures
-            self._last_error = None
-            return result
+            if self._state is not ControlPlaneCommandRetentionWorkerState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return ControlPlaneCommandRetentionResult(
+                        planned=0, deleted=0, conflicts=0, failures=0, completed_at=tick_at
+                    )
+                raise ControlPlaneCommandRetentionWorkerStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    self._last_tick_at = tick_at
+                    try:
+                        result = await self._service.run(self._policy, now=tick_at)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return ControlPlaneCommandRetentionResult(
+                            planned=0,
+                            deleted=0,
+                            conflicts=0,
+                            failures=0,
+                            completed_at=tick_at,
+                        )
+                    self._planned += result.planned
+                    self._deleted += result.deleted
+                    self._conflicts += result.conflicts
+                    self._failures += result.failures
+                    self._last_error = None
+                    return result
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> ControlPlaneCommandRetentionWorkerSnapshot:
         async with self._state_lock:

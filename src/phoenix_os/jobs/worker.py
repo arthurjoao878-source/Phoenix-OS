@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.jobs.contracts import JobRun
 from phoenix_os.jobs.errors import JobWorkerStateError
 from phoenix_os.jobs.scheduler import JobScheduler
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 type JobClock = Callable[[], datetime]
 
@@ -95,6 +97,10 @@ class JobWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._tick_operations = ServiceOperationDrain(JobWorkerStateError)
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
+        self._stop_owner: asyncio.Task[object] | None = None
 
     @property
     def state(self) -> JobWorkerState:
@@ -113,27 +119,103 @@ class JobWorker:
                 name=f"phoenix-job-worker:{self._worker}",
             )
 
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return self._state is not JobWorkerState.STOPPED
+
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._scheduler._operations, self._tick_operations)
+
+    def request_worker_drain(self) -> None:
+        """Seal tick admission without closing dependencies."""
+        if self.state is JobWorkerState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise JobWorkerStateError("cannot drain worker from an owned operation")
+        if self._state is JobWorkerState.STOPPED:
+            return
+        self._state = JobWorkerState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        """Wait for the owned loop and admitted tick, preserving both on cancellation."""
+        if self.state is JobWorkerState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise JobWorkerStateError("cannot wait for own worker drain")
+        if self._state is JobWorkerState.STOPPED:
+            return
+        if self._state is not JobWorkerState.STOPPING:
+            raise JobWorkerStateError("worker drain must be requested first")
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "worker loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "worker loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object) -> None:
         """Stop new ticks, wait for the active tick, and close the scheduler."""
 
         del context
-        async with self._state_lock:
-            if self._state is JobWorkerState.STOPPED:
-                return
-            if self._state is JobWorkerState.CREATED:
-                self._state = JobWorkerState.STOPPING
-            elif self._state is JobWorkerState.RUNNING:
-                self._state = JobWorkerState.STOPPING
-                self._stop_requested.set()
-            task = self._task
-
-        if task is not None:
-            await task
-        await self._scheduler.close()
-
-        async with self._state_lock:
-            self._task = None
-            self._state = JobWorkerState.STOPPED
+        if self.state is JobWorkerState.STOPPED:
+            return
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner or caller is self._stop_owner:
+            raise JobWorkerStateError("cannot stop worker from an owned operation")
+        async with self._stop_lock:
+            self._stop_owner = caller
+            try:
+                async with self._state_lock:
+                    if self._state is JobWorkerState.STOPPED:
+                        return
+                    self._state = JobWorkerState.STOPPING
+                    self._stop_requested.set()
+                    task = self._task
+                if task is not None:
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError as exc:
+                        if task.cancelled():
+                            raise ShutdownUnconfirmedError(
+                                "worker loop cancelled without drain confirmation"
+                            ) from exc
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError(
+                            "worker loop failed before drain confirmation"
+                        ) from exc
+                async with self._tick_lock:
+                    try:
+                        await self._scheduler.close()
+                        if not self._scheduler.closed:
+                            raise ShutdownUnconfirmedError("worker service still open")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError(
+                            "worker service closure unconfirmed"
+                        ) from exc
+                async with self._state_lock:
+                    self._task = None
+                    self._state = JobWorkerState.STOPPED
+            finally:
+                self._stop_owner = None
 
     async def run_once(self, *, now: datetime | None = None) -> tuple[JobRun, ...]:
         """Execute one bounded tick and isolate infrastructure failures from the loop."""
@@ -145,24 +227,33 @@ class JobWorker:
             raise ValueError("now must be timezone-aware")
 
         async with self._tick_lock:
-            self._ticks += 1
-            self._last_tick_at = tick_at
-            try:
-                runs = await self._scheduler.run_due(
-                    now=tick_at,
-                    worker=self._worker,
-                    lease_ttl=self._lease_ttl,
-                    limit=self._batch_size,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return ()
-            self._runs += len(runs)
-            self._last_error = None
-            return runs
+            if self._state is not JobWorkerState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return ()
+                raise JobWorkerStateError("worker tick admission sealed")
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    self._last_tick_at = tick_at
+                    try:
+                        runs = await self._scheduler.run_due(
+                            now=tick_at,
+                            worker=self._worker,
+                            lease_ttl=self._lease_ttl,
+                            limit=self._batch_size,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return ()
+                    self._runs += len(runs)
+                    self._last_error = None
+                    return runs
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> JobWorkerSnapshot:
         """Return stable worker counters without job arguments or outputs."""

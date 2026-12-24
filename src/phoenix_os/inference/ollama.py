@@ -38,6 +38,10 @@ from phoenix_os.inference.errors import (
     InferenceTimeoutError,
     ModelProviderExecutionError,
 )
+from phoenix_os.inference.ollama_native_tools import (
+    NativeToolTurn,
+    project_native_tool_turn,
+)
 
 OLLAMA_PROVIDER_ID = ModelProviderId("ollama-local")
 OLLAMA_ENDPOINT_URL = "http://127.0.0.1:11434/"
@@ -54,6 +58,8 @@ MAX_OLLAMA_RESPONSE_LINE_BYTES = 8_192
 MAX_OLLAMA_JSON_DEPTH = 32
 MAX_OLLAMA_JSON_ITEMS = 8_192
 MAX_OLLAMA_STREAM_FRAME_BYTES = 262_144
+MIN_OLLAMA_CONTEXT_TOKENS = 2_048
+MAX_OLLAMA_CONTEXT_TOKENS = 131_072
 
 _HEADER_NAME_PATTERN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 _CHUNK_SIZE_PATTERN = re.compile(rb"[0-9A-Fa-f]+\Z")
@@ -131,6 +137,30 @@ class OllamaModelBinding:
             if _DIGEST_PATTERN.fullmatch(normalized) is None:
                 raise ValueError("expected_digest must be a 64-character hexadecimal digest")
             object.__setattr__(self, "expected_digest", normalized)
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaNativeToolBinding(OllamaModelBinding):
+    """Opt-in binding that offers Phoenix tools through native Ollama tool calling.
+
+    A separate type keeps the durable compatibility evidence of ordinary bindings unchanged,
+    while the extra fields make a native binding distinguishable from them.
+    """
+
+    native_tool_protocol: int = 1
+    context_tokens: int = 8_192
+
+    def __post_init__(self) -> None:
+        # Zero-argument super() is unavailable in slotted dataclasses on Python 3.12.
+        OllamaModelBinding.__post_init__(self)
+        if self.structured_json or self.structured_json_schema is not None:
+            raise ValueError("native tool calling excludes structured JSON output")
+        if type(self.native_tool_protocol) is not int or self.native_tool_protocol != 1:
+            raise ValueError("native_tool_protocol is unsupported")
+        if type(self.context_tokens) is not int:
+            raise TypeError("context_tokens must be an integer")
+        if not MIN_OLLAMA_CONTEXT_TOKENS <= self.context_tokens <= MAX_OLLAMA_CONTEXT_TOKENS:
+            raise ValueError("context_tokens is outside the reviewed bound")
 
 
 class OllamaModelAvailability(StrEnum):
@@ -716,16 +746,34 @@ class OllamaModelProvider:
             "stream": False,
             "think": False,
         }
+        native_turn: NativeToolTurn | None = None
+        if isinstance(binding, OllamaNativeToolBinding):
+            native_turn = project_native_tool_turn(request.messages)
+            document["messages"] = list(native_turn.messages)
+            if native_turn.tools:
+                document["tools"] = list(native_turn.tools)
+            document["options"] = {
+                "num_predict": request.max_output_tokens,
+                "num_ctx": binding.context_tokens,
+                "temperature": 0,
+            }
+            # Refuse an oversized prompt instead of silently dropping part of it.
+            document["truncate"] = False
+            document["shift"] = False
         response_format = _binding_response_format(binding)
         if response_format is not None:
             document["format"] = response_format
         encoded = _encode_json(document, maximum_bytes=MAX_OLLAMA_REQUEST_BYTES)
         body = await self._transport.request("POST", OLLAMA_CHAT_TARGET, encoded)
         decoded = _decode_json(body)
+        if native_turn is not None:
+            decoded = _native_response_document(decoded, native_turn)
         return _decode_complete_response(decoded, request, binding)
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceChunk]:
         binding = self._binding_for_request(request)
+        if isinstance(binding, OllamaNativeToolBinding):
+            raise ModelProviderExecutionError()
         if request.parameters:
             raise ModelProviderExecutionError()
 
@@ -1256,6 +1304,20 @@ def _decode_stream_response(
             cached_input_tokens=0,
         ),
     )
+
+
+def _native_response_document(value: object, turn: NativeToolTurn) -> Mapping[str, object]:
+    """Replace native output with its Phoenix envelope before the ordinary strict decode."""
+
+    document = _mapping(value)
+    _raise_for_provider_error(document)
+    if _string(document, "done_reason") != "stop":
+        # A cut-off native answer has no closing envelope to reveal the truncation.
+        raise InferenceMalformedOutputError()
+    message = dict(_mapping(document.get("message")))
+    tool_calls = message.pop("tool_calls", None)
+    message["content"] = turn.envelope(_string(message, "content"), tool_calls)
+    return {**document, "message": message}
 
 
 def _decode_complete_response(

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.control_plane.durable_session_contracts import (
     MAX_DURABLE_SESSION_PAGE_SIZE,
     ControlPlaneDurableSessionPageRequest,
@@ -25,6 +26,7 @@ from phoenix_os.control_plane.operator_contracts import (
     ControlPlaneOperatorRegistry,
     ControlPlaneOperatorStatus,
 )
+from phoenix_os.runtime.errors import RuntimeStateError, ShutdownUnconfirmedError
 
 type ControlPlaneDurableSessionRecoveryClock = Callable[[], datetime]
 
@@ -80,6 +82,7 @@ class ControlPlaneDurableSessionRecoveryService:
     ) -> None:
         if not callable(clock):
             raise TypeError("durable session recovery clock must be callable")
+        self._operations = ServiceOperationDrain(RuntimeStateError)
         self._repository = repository
         self._registry = registry
         self._clock = clock
@@ -90,68 +93,69 @@ class ControlPlaneDurableSessionRecoveryService:
         limit: int = 100,
         now: datetime | None = None,
     ) -> ControlPlaneDurableSessionRecoveryBatch:
-        if limit <= 0 or limit > MAX_DURABLE_SESSION_PAGE_SIZE:
-            raise ValueError(
-                f"durable session recovery limit must be between 1 and "
-                f"{MAX_DURABLE_SESSION_PAGE_SIZE}"
-            )
-        recovered_at = self._clock() if now is None else now
-        _require_aware(recovered_at, "durable session recovery time")
-        page = await self._repository.list_page(
-            ControlPlaneDurableSessionPageRequest(
-                limit=limit,
-                status=ControlPlaneDurableSessionStatus.ACTIVE,
-            )
-        )
-        recovered: list[ControlPlaneDurableSessionRecord] = []
-        healthy = 0
-        conflicts = 0
-        failures = 0
-        eligible = 0
-        for record in reversed(page.items):
-            try:
-                operator = await self._registry.get(record.operator_id)
-                reason = _recovery_reason(record, operator=operator, now=recovered_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                eligible += 1
-                failures += 1
-                continue
-            if reason is None:
-                healthy += 1
-                continue
-            eligible += 1
-            status = (
-                ControlPlaneDurableSessionStatus.EXPIRED
-                if reason.expiration
-                else ControlPlaneDurableSessionStatus.REVOKED
-            )
-            try:
-                updated = await self._repository.terminate(
-                    record.id,
-                    expected_revision=record.revision,
-                    status=status,
-                    reason=reason,
-                    terminated_at=max(recovered_at, record.last_seen_at),
+        with self._operations.operation():
+            if limit <= 0 or limit > MAX_DURABLE_SESSION_PAGE_SIZE:
+                raise ValueError(
+                    f"durable session recovery limit must be between 1 and "
+                    f"{MAX_DURABLE_SESSION_PAGE_SIZE}"
                 )
-            except asyncio.CancelledError:
-                raise
-            except ControlPlaneDurableSessionConflictError:
-                conflicts += 1
-            except Exception:
-                failures += 1
-            else:
-                recovered.append(updated)
-        return ControlPlaneDurableSessionRecoveryBatch(
-            scanned=len(page.items),
-            eligible=eligible,
-            recovered=len(recovered),
-            healthy=healthy,
-            conflicts=conflicts,
-            failures=failures,
-            records=tuple(recovered),
-        )
+            recovered_at = self._clock() if now is None else now
+            _require_aware(recovered_at, "durable session recovery time")
+            page = await self._repository.list_page(
+                ControlPlaneDurableSessionPageRequest(
+                    limit=limit,
+                    status=ControlPlaneDurableSessionStatus.ACTIVE,
+                )
+            )
+            recovered: list[ControlPlaneDurableSessionRecord] = []
+            healthy = 0
+            conflicts = 0
+            failures = 0
+            eligible = 0
+            for record in reversed(page.items):
+                try:
+                    operator = await self._registry.get(record.operator_id)
+                    reason = _recovery_reason(record, operator=operator, now=recovered_at)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    eligible += 1
+                    failures += 1
+                    continue
+                if reason is None:
+                    healthy += 1
+                    continue
+                eligible += 1
+                status = (
+                    ControlPlaneDurableSessionStatus.EXPIRED
+                    if reason.expiration
+                    else ControlPlaneDurableSessionStatus.REVOKED
+                )
+                try:
+                    updated = await self._repository.terminate(
+                        record.id,
+                        expected_revision=record.revision,
+                        status=status,
+                        reason=reason,
+                        terminated_at=max(recovered_at, record.last_seen_at),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except ControlPlaneDurableSessionConflictError:
+                    conflicts += 1
+                except Exception:
+                    failures += 1
+                else:
+                    recovered.append(updated)
+            return ControlPlaneDurableSessionRecoveryBatch(
+                scanned=len(page.items),
+                eligible=eligible,
+                recovered=len(recovered),
+                healthy=healthy,
+                conflicts=conflicts,
+                failures=failures,
+                records=tuple(recovered),
+            )
 
 
 class ControlPlaneDurableSessionRecoveryWorkerState(StrEnum):
@@ -239,6 +243,11 @@ class ControlPlaneDurableSessionRecoveryWorker:
         self._stop_requested = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._tick_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
+        self._tick_owner: asyncio.Task[object] | None = None
+        self._tick_operations = ServiceOperationDrain(
+            ControlPlaneDurableSessionRecoveryWorkerStateError
+        )
 
     @property
     def state(self) -> ControlPlaneDurableSessionRecoveryWorkerState:
@@ -257,22 +266,60 @@ class ControlPlaneDurableSessionRecoveryWorker:
                 name=f"phoenix-durable-session-recovery:{self._worker}",
             )
 
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (self._tick_operations, self._service._operations)
+
+    def _require_drain_caller(self) -> None:
+        self._tick_operations.require_shutdown_owner()
+        caller = asyncio.current_task()
+        if caller is self._task or caller is self._tick_owner:
+            raise ControlPlaneDurableSessionRecoveryWorkerStateError(
+                "cannot drain worker from owned operation"
+            )
+
+    def request_worker_drain(self) -> None:
+        if self.state is ControlPlaneDurableSessionRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        self._state = ControlPlaneDurableSessionRecoveryWorkerState.STOPPING
+        self._stop_requested.set()
+
+    async def wait_worker_drained(self) -> None:
+        if self.state is ControlPlaneDurableSessionRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        if self._state is not ControlPlaneDurableSessionRecoveryWorkerState.STOPPING:
+            raise ControlPlaneDurableSessionRecoveryWorkerStateError(
+                "worker drain must be requested first"
+            )
+        task = self._task
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                if task.cancelled():
+                    raise ShutdownUnconfirmedError(
+                        "maintenance loop cancelled without drain confirmation"
+                    ) from exc
+                raise
+            except Exception as exc:
+                raise ShutdownUnconfirmedError(
+                    "maintenance loop failed before drain confirmation"
+                ) from exc
+        async with self._tick_lock:
+            pass
+
     async def stop(self, context: object) -> None:
         del context
-        async with self._state_lock:
-            if self._state is ControlPlaneDurableSessionRecoveryWorkerState.STOPPED:
-                return
-            if self._state is ControlPlaneDurableSessionRecoveryWorkerState.CREATED:
-                self._state = ControlPlaneDurableSessionRecoveryWorkerState.STOPPING
-            elif self._state is ControlPlaneDurableSessionRecoveryWorkerState.RUNNING:
-                self._state = ControlPlaneDurableSessionRecoveryWorkerState.STOPPING
-                self._stop_requested.set()
-            task = self._task
-        if task is not None:
-            await task
-        async with self._state_lock:
-            self._task = None
-            self._state = ControlPlaneDurableSessionRecoveryWorkerState.STOPPED
+        if self.state is ControlPlaneDurableSessionRecoveryWorkerState.STOPPED:
+            return
+        self._require_drain_caller()
+        async with self._stop_lock:
+            self.request_worker_drain()
+            await self.wait_worker_drained()
+            async with self._state_lock:
+                self._task = None
+                self._state = ControlPlaneDurableSessionRecoveryWorkerState.STOPPED
 
     async def run_once(
         self,
@@ -286,23 +333,34 @@ class ControlPlaneDurableSessionRecoveryWorker:
         tick_at = self._clock() if now is None else now
         _require_aware(tick_at, "durable session recovery tick")
         async with self._tick_lock:
-            self._ticks += 1
-            self._last_tick_at = tick_at
-            try:
-                batch = await self._service.recover(limit=self._batch_size, now=tick_at)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                self._failures += 1
-                self._last_error = type(exception).__name__
-                return ControlPlaneDurableSessionRecoveryBatch(0, 0, 0, 0, 0, 0)
-            self._scanned += batch.scanned
-            self._recovered += batch.recovered
-            self._healthy += batch.healthy
-            self._conflicts += batch.conflicts
-            self._failures += batch.failures
-            self._last_error = None
-            return batch
+            if self._state is not ControlPlaneDurableSessionRecoveryWorkerState.RUNNING:
+                if asyncio.current_task() is self._task and self._stop_requested.is_set():
+                    return ControlPlaneDurableSessionRecoveryBatch(0, 0, 0, 0, 0, 0)
+                raise ControlPlaneDurableSessionRecoveryWorkerStateError(
+                    "worker tick admission sealed"
+                )
+            with self._tick_operations.operation():
+                self._tick_owner = asyncio.current_task()
+                try:
+                    self._ticks += 1
+                    self._last_tick_at = tick_at
+                    try:
+                        batch = await self._service.recover(limit=self._batch_size, now=tick_at)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        self._failures += 1
+                        self._last_error = type(exception).__name__
+                        return ControlPlaneDurableSessionRecoveryBatch(0, 0, 0, 0, 0, 0)
+                    self._scanned += batch.scanned
+                    self._recovered += batch.recovered
+                    self._healthy += batch.healthy
+                    self._conflicts += batch.conflicts
+                    self._failures += batch.failures
+                    self._last_error = None
+                    return batch
+                finally:
+                    self._tick_owner = None
 
     async def snapshot(self) -> ControlPlaneDurableSessionRecoveryWorkerSnapshot:
         async with self._state_lock:

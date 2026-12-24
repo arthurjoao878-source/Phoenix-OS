@@ -39,6 +39,14 @@ class InferenceEndpointRejectionCode(StrEnum):
     DESTINATION_NOT_ALLOWED = "destination_not_allowed"
 
 
+class ModelOutputProblem(StrEnum):
+    """Finite reasons for rejecting a native tool answer, safe for local diagnostics."""
+
+    EMPTY_ANSWER = "empty_answer"
+    UNKNOWN_TOOL = "unknown_tool"
+    PATCH_FILE_NOT_READ = "patch_file_not_read"
+
+
 class InferenceError(Exception):
     """Base class for inference failures."""
 
@@ -167,7 +175,10 @@ class InferenceMalformedOutputError(InferenceError):
 
     code = InferenceErrorCode.MALFORMED_OUTPUT
 
-    def __init__(self) -> None:
+    def __init__(self, problem: ModelOutputProblem | None = None) -> None:
+        if problem is not None and not isinstance(problem, ModelOutputProblem):
+            raise TypeError("problem must be ModelOutputProblem or None")
+        self.problem = problem
         super().__init__("model provider output is invalid")
 
 

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from phoenix_os._core_operation_drain import CoreAdmissionSealedError, CoreOperationDrain
 from phoenix_os.agent.errors import (
     AgentCodecError,
     AgentLimitExceededError,
@@ -47,6 +49,7 @@ from phoenix_os.agent.workspace_contracts import (
     WorkspaceStore,
     WorkspaceTransferAdapterId,
     WorkspaceTransferReference,
+    _workspace_quarantined,
     artifact_content_digest,
 )
 from phoenix_os.agent.workspace_observer import (
@@ -59,6 +62,7 @@ from phoenix_os.agent.workspace_observer import (
 )
 from phoenix_os.agent.workspace_transfer import WorkspaceTransferAdapter
 from phoenix_os.policy import SecurityContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 type Clock = Callable[[], datetime]
 
@@ -114,6 +118,8 @@ class AgentWorkspaceService:
         self._observer = resolved_observer
         self._clock = clock
         self._closed = False
+        self._operations = CoreOperationDrain()
+        self._close_lock = asyncio.Lock()
 
     @property
     def closed(self) -> bool:
@@ -131,34 +137,40 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ArtifactListResult:
         self._require_request_context(request, ArtifactListRequest, context)
-        self._ensure_open()
-        started = time.perf_counter()
-        try:
-            await self._authorizer.authorize_list(request, context)
-            result = await self._store.list(request)
-            await _run_final_admission(
-                final_admission,
-                source_provenance_attributes=tuple(
-                    _workspace_provenance_attributes(record) for record in result.artifacts
-                ),
-            )
-        except BaseException as exception:
-            self._observe_failure(
-                operation=AgentWorkspaceOperation.LIST,
-                scope=request.scope,
-                artifact_id=None,
+        with self._operation():
+            self._ensure_open()
+            started = time.perf_counter()
+            try:
+                await self._authorizer.authorize_list(request, context)
+                result = await self._store.list(request)
+                self._require_exact_list_result(result, request)
+                await _run_final_admission(
+                    final_admission,
+                    source_provenance_attributes=tuple(
+                        _workspace_provenance_attributes(record) for record in result.artifacts
+                    ),
+                )
+                self._require_not_quarantined()
+                now = self._now()
+                for record in result.artifacts:
+                    self._require_temporal_record(record, require_live=True, now=now)
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.LIST,
+                    scope=request.scope,
+                    artifact_id=None,
+                    context=context,
+                    exception=exception,
+                    started=started,
+                )
+                raise
+            self._observe_list_result(
+                request=request,
+                result=result,
                 context=context,
-                exception=exception,
                 started=started,
             )
-            raise
-        self._observe_list_result(
-            request=request,
-            result=result,
-            context=context,
-            started=started,
-        )
-        return result
+            return result
 
     async def read(
         self,
@@ -168,48 +180,53 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ArtifactReadResult | None:
         self._require_request_context(request, ArtifactReadRequest, context)
-        self._ensure_open()
-        started = time.perf_counter()
-        try:
-            await self._authorizer.authorize_read(request, context)
-            initial = await self._store.read(request)
-            if initial is None:
-                await _run_final_admission(final_admission)
-                result = None
-            else:
-                bound_request = replace(
-                    request,
-                    expected_version=initial.record.version,
-                    created_at=self._now(),
+        with self._operation():
+            self._ensure_open()
+            started = time.perf_counter()
+            try:
+                await self._authorizer.authorize_read(request, context)
+                initial = await self._store.read(request)
+                if initial is None:
+                    await _run_final_admission(final_admission)
+                    result = None
+                else:
+                    self._require_exact_read_result(initial, request)
+                    bound_request = replace(
+                        request,
+                        expected_version=initial.record.version,
+                        created_at=self._now(),
+                    )
+                    await self._authorizer.authorize_read(bound_request, context)
+                    admitted = await self._store.read(bound_request)
+                    if admitted is None or admitted != initial:
+                        raise AgentStateConflictError()
+                    self._require_exact_read_result(admitted, bound_request)
+                    await _run_final_admission(
+                        final_admission,
+                        source_provenance_attributes=(
+                            _workspace_provenance_attributes(admitted.record),
+                        ),
+                    )
+                    self._require_temporal_record(admitted.record, require_live=True)
+                    result = admitted
+                self._require_not_quarantined()
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.READ,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    context=context,
+                    exception=exception,
+                    started=started,
                 )
-                await self._authorizer.authorize_read(bound_request, context)
-                admitted = await self._store.read(bound_request)
-                if admitted is None or admitted != initial:
-                    raise AgentStateConflictError()
-                await _run_final_admission(
-                    final_admission,
-                    source_provenance_attributes=(
-                        _workspace_provenance_attributes(admitted.record),
-                    ),
-                )
-                result = admitted
-        except BaseException as exception:
-            self._observe_failure(
-                operation=AgentWorkspaceOperation.READ,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
+                raise
+            self._observe_read_result(
+                request=request,
+                result=result,
                 context=context,
-                exception=exception,
                 started=started,
             )
-            raise
-        self._observe_read_result(
-            request=request,
-            result=result,
-            context=context,
-            started=started,
-        )
-        return result
+            return result
 
     async def write(
         self,
@@ -219,35 +236,37 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ArtifactRecord:
         self._require_request_context(request, ArtifactWriteRequest, context)
-        self._ensure_open()
-        started = time.perf_counter()
-        try:
-            await self._authorizer.authorize_write(request, context)
+        with self._operation():
             self._ensure_open()
-            grant = await _run_final_admission(
-                final_admission,
-                mutation_bytes=len(request.content),
-            )
-            admitted_request = _workspace_request_with_grant(request, grant)
-            record = await self._store.write(admitted_request)
-        except BaseException as exception:
-            self._observe_failure(
+            started = time.perf_counter()
+            try:
+                await self._authorizer.authorize_write(request, context)
+                self._ensure_open()
+                grant = await _run_final_admission(
+                    final_admission,
+                    mutation_bytes=len(request.content),
+                )
+                admitted_request = _workspace_request_with_grant(request, grant)
+                record = await self._store.write(admitted_request)
+                self._require_exact_written_record(record, admitted_request)
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.WRITE,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    context=context,
+                    exception=exception,
+                    started=started,
+                    byte_count=len(request.content),
+                )
+                raise
+            self._observe_record(
                 operation=AgentWorkspaceOperation.WRITE,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
+                record=record,
                 context=context,
-                exception=exception,
                 started=started,
-                byte_count=len(request.content),
             )
-            raise
-        self._observe_record(
-            operation=AgentWorkspaceOperation.WRITE,
-            record=record,
-            context=context,
-            started=started,
-        )
-        return record
+            return record
 
     async def delete(
         self,
@@ -257,34 +276,35 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> None:
         self._require_request_context(request, ArtifactDeleteRequest, context)
-        self._ensure_open()
-        started = time.perf_counter()
-        try:
-            await self._authorizer.authorize_delete(request, context)
+        with self._operation():
             self._ensure_open()
-            await _run_final_admission(final_admission)
-            await self._store.delete(request)
-        except BaseException as exception:
-            self._observe_failure(
-                operation=AgentWorkspaceOperation.DELETE,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
-                context=context,
-                exception=exception,
-                started=started,
+            started = time.perf_counter()
+            try:
+                await self._authorizer.authorize_delete(request, context)
+                self._ensure_open()
+                await _run_final_admission(final_admission)
+                await self._store.delete(request)
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.DELETE,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    context=context,
+                    exception=exception,
+                    started=started,
+                )
+                raise
+            self._observe(
+                AgentWorkspaceOperationObservation(
+                    operation=AgentWorkspaceOperation.DELETE,
+                    outcome=AgentWorkspaceOperationOutcome.SUCCEEDED,
+                    namespace=request.scope.namespace,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    duration_ms=_duration_ms(started),
+                ),
+                context,
             )
-            raise
-        self._observe(
-            AgentWorkspaceOperationObservation(
-                operation=AgentWorkspaceOperation.DELETE,
-                outcome=AgentWorkspaceOperationOutcome.SUCCEEDED,
-                namespace=request.scope.namespace,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
-                duration_ms=_duration_ms(started),
-            ),
-            context,
-        )
 
     async def import_artifact(
         self,
@@ -294,89 +314,91 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ArtifactTransferReceipt:
         self._require_request_context(request, ArtifactImportRequest, context)
-        self._ensure_open()
-        self._require_not_future(request.created_at)
-        started = time.perf_counter()
-        try:
-            # Import is its own authority. The source cannot be touched before the
-            # first exact policy decision and this path intentionally bypasses write().
-            await self._authorizer.authorize_import(request, context)
+        with self._operation():
             self._ensure_open()
-            await _run_final_admission(final_admission)
-            adapter, adapter_id = self._require_transfer_adapter()
-            imported = await self._call_import_adapter(
-                adapter,
-                request.source_reference,
-                max_bytes=self._limits.max_artifact_bytes,
-            )
-            validated = self._validated_import_result(imported)
+            self._require_not_future(request.created_at)
+            started = time.perf_counter()
+            try:
+                # Import is its own authority. The source cannot be touched before the
+                # first exact policy decision and this path intentionally bypasses write().
+                await self._authorizer.authorize_import(request, context)
+                self._ensure_open()
+                await _run_final_admission(final_admission)
+                self._require_not_quarantined()
+                adapter, adapter_id = self._require_transfer_adapter()
+                imported = await self._call_import_adapter(
+                    adapter,
+                    request.source_reference,
+                    max_bytes=self._limits.max_artifact_bytes,
+                )
+                validated = self._validated_import_result(imported)
 
-            mutation_time = self._now()
-            admission_request = replace(request, created_at=mutation_time)
-            await self._authorizer.authorize_import(admission_request, context)
-            # Runtime shutdown may close this boundary while a cancellation-suppressing
-            # source adapter is still returning. Never begin an authoritative mutation
-            # after the service has been closed.
-            self._ensure_open()
-            grant = await _run_final_admission(
-                final_admission,
-                mutation_bytes=len(validated.content),
-            )
-            write_request = ArtifactWriteRequest(
-                scope=request.scope,
-                artifact_id=request.artifact_id,
-                logical_path=validated.logical_path,
-                content=validated.content,
-                media_type=validated.media_type,
-                metadata=validated.metadata,
-                provenance=ArtifactProvenance(
-                    origin=ArtifactOriginKind.IMPORT,
-                    content_digest=validated.content_digest,
+                mutation_time = self._now()
+                admission_request = replace(request, created_at=mutation_time)
+                await self._authorizer.authorize_import(admission_request, context)
+                # Runtime shutdown may close this boundary while a cancellation-suppressing
+                # source adapter is still returning. Never begin an authoritative mutation
+                # after the service has been closed.
+                self._ensure_open()
+                grant = await _run_final_admission(
+                    final_admission,
+                    mutation_bytes=len(validated.content),
+                )
+                write_request = ArtifactWriteRequest(
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    logical_path=validated.logical_path,
+                    content=validated.content,
+                    media_type=validated.media_type,
+                    metadata=validated.metadata,
+                    provenance=ArtifactProvenance(
+                        origin=ArtifactOriginKind.IMPORT,
+                        content_digest=validated.content_digest,
+                        created_at=mutation_time,
+                        source_version=validated.source_version,
+                        attributes={"transfer_adapter_id": adapter_id.value},
+                    ),
+                    expected_version=request.expected_version,
                     created_at=mutation_time,
-                    source_version=validated.source_version,
-                    attributes={"transfer_adapter_id": adapter_id.value},
-                ),
-                expected_version=request.expected_version,
-                created_at=mutation_time,
-            )
-            write_request = _workspace_request_with_grant(
-                write_request,
-                grant,
-            )
-            record = await self._store.write(write_request)
-            self._require_exact_written_record(record, write_request)
-            receipt = ArtifactTransferReceipt(
-                direction=ArtifactTransferDirection.IMPORT,
-                scope=record.scope,
-                artifact_id=record.artifact_id,
-                version=record.version,
-                content_digest=record.content_digest,
-                byte_length=record.byte_length,
-                adapter_id=adapter_id,
-                completed_at=record.updated_at,
-                transfer_reference=validated.transfer_reference,
-            )
-        except BaseException as exception:
-            self._observe_failure(
-                operation=AgentWorkspaceOperation.IMPORT,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
-                context=context,
-                exception=exception,
-                started=started,
-                transfer_direction=ArtifactTransferDirection.IMPORT,
-            )
-            raise
+                )
+                write_request = _workspace_request_with_grant(
+                    write_request,
+                    grant,
+                )
+                record = await self._store.write(write_request)
+                self._require_exact_written_record(record, write_request)
+                receipt = ArtifactTransferReceipt(
+                    direction=ArtifactTransferDirection.IMPORT,
+                    scope=record.scope,
+                    artifact_id=record.artifact_id,
+                    version=record.version,
+                    content_digest=record.content_digest,
+                    byte_length=record.byte_length,
+                    adapter_id=adapter_id,
+                    completed_at=record.updated_at,
+                    transfer_reference=validated.transfer_reference,
+                )
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.IMPORT,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    context=context,
+                    exception=exception,
+                    started=started,
+                    transfer_direction=ArtifactTransferDirection.IMPORT,
+                )
+                raise
 
-        # WorkspaceStore.write owns the authoritative cancellation boundary. Observer
-        # admission is synchronous and non-blocking, so no await follows commit.
-        self._observe_receipt(
-            operation=AgentWorkspaceOperation.IMPORT,
-            receipt=receipt,
-            context=context,
-            started=started,
-        )
-        return receipt
+            # WorkspaceStore.write owns the authoritative cancellation boundary. Observer
+            # admission is synchronous and non-blocking, so no await follows commit.
+            self._observe_receipt(
+                operation=AgentWorkspaceOperation.IMPORT,
+                receipt=receipt,
+                context=context,
+                started=started,
+            )
+            return receipt
 
     async def export_artifact(
         self,
@@ -386,122 +408,140 @@ class AgentWorkspaceService:
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ArtifactTransferReceipt:
         self._require_request_context(request, ArtifactExportRequest, context)
-        self._ensure_open()
-        self._require_not_future(request.created_at)
-        started = time.perf_counter()
-        try:
-            # Export authority permits this one transfer but never exposes read() as
-            # a public capability. Denial occurs before the store or adapter is used.
-            await self._authorizer.authorize_export(request, context)
-            adapter, adapter_id = self._require_transfer_adapter()
-            loaded = await self._store.read(
-                ArtifactReadRequest(
-                    scope=request.scope,
-                    artifact_id=request.artifact_id,
-                    expected_version=request.expected_version,
-                    created_at=request.created_at,
-                )
-            )
-            if loaded is None:
-                raise AgentStateConflictError()
-            initial_record, initial_content = self._require_exact_read_result(loaded, request)
-            if initial_record.version != request.expected_version:
-                raise AgentStateConflictError()
-
-            side_effect_time = self._now()
-            admission_request = replace(request, created_at=side_effect_time)
-            await self._authorizer.authorize_export(admission_request, context)
-            admission_time = self._now()
-            admitted = await self._store.read(
-                ArtifactReadRequest(
-                    scope=request.scope,
-                    artifact_id=request.artifact_id,
-                    expected_version=admission_request.expected_version,
-                    created_at=admission_time,
-                )
-            )
-            if admitted is None:
-                raise AgentStateConflictError()
-            record, content = self._require_exact_read_result(admitted, request)
-            if record.version != request.expected_version:
-                raise AgentStateConflictError()
-            if (
-                record.version != initial_record.version
-                or record.content_digest != initial_record.content_digest
-                or record.byte_length != initial_record.byte_length
-                or content != initial_content
-            ):
-                raise AgentStateConflictError()
-
-            # This second authoritative read is the export admission point. It occurs
-            # after fresh authorization and no await separates its result from entry
-            # into the adapter. No StateStore transaction spans provider I/O.
-            # The second authoritative read is complete. Re-check the service
-            # boundary immediately before admitting the external export side effect so
-            # Runtime shutdown cannot start a new transfer after admission closes.
+        with self._operation():
             self._ensure_open()
-            await _run_final_admission(
-                final_admission,
-                source_provenance_attributes=(_workspace_provenance_attributes(record),),
-                source_record_version=record.version.value,
-                source_content_digest=str(record.content_digest),
-            )
-            assert record.logical_path is not None
-            assert record.media_type is not None
-            exported = await self._call_export_adapter(
-                adapter,
-                WorkspaceExportPayload(
+            self._require_not_future(request.created_at)
+            started = time.perf_counter()
+            try:
+                # Export authority permits this one transfer but never exposes read() as
+                # a public capability. Denial occurs before the store or adapter is used.
+                await self._authorizer.authorize_export(request, context)
+                adapter, adapter_id = self._require_transfer_adapter()
+                loaded = await self._store.read(
+                    ArtifactReadRequest(
+                        scope=request.scope,
+                        artifact_id=request.artifact_id,
+                        expected_version=request.expected_version,
+                        created_at=request.created_at,
+                    )
+                )
+                if loaded is None:
+                    raise AgentStateConflictError()
+                initial_record, initial_content = self._require_exact_read_result(loaded, request)
+                if initial_record.version != request.expected_version:
+                    raise AgentStateConflictError()
+
+                side_effect_time = self._now()
+                admission_request = replace(request, created_at=side_effect_time)
+                await self._authorizer.authorize_export(admission_request, context)
+                admission_time = self._now()
+                admitted = await self._store.read(
+                    ArtifactReadRequest(
+                        scope=request.scope,
+                        artifact_id=request.artifact_id,
+                        expected_version=admission_request.expected_version,
+                        created_at=admission_time,
+                    )
+                )
+                if admitted is None:
+                    raise AgentStateConflictError()
+                record, content = self._require_exact_read_result(admitted, request)
+                if record.version != request.expected_version:
+                    raise AgentStateConflictError()
+                if record != initial_record or content != initial_content:
+                    raise AgentStateConflictError()
+
+                # This second authoritative read is the export admission point. It occurs
+                # after fresh authorization and no await separates its result from entry
+                # into the adapter. No StateStore transaction spans provider I/O.
+                # The second authoritative read is complete. Re-check the service
+                # boundary immediately before admitting the external export side effect so
+                # Runtime shutdown cannot start a new transfer after admission closes.
+                self._ensure_open()
+                await _run_final_admission(
+                    final_admission,
+                    source_provenance_attributes=(_workspace_provenance_attributes(record),),
+                    source_record_version=record.version.value,
+                    source_content_digest=str(record.content_digest),
+                )
+                self._require_not_quarantined()
+                self._require_temporal_record(record, require_live=True)
+                assert record.logical_path is not None
+                assert record.media_type is not None
+                exported = await self._call_export_adapter(
+                    adapter,
+                    WorkspaceExportPayload(
+                        scope=record.scope,
+                        artifact_id=record.artifact_id,
+                        version=record.version,
+                        logical_path=record.logical_path,
+                        media_type=record.media_type,
+                        content_digest=record.content_digest,
+                        content=content,
+                        destination_reference=admission_request.destination_reference,
+                    ),
+                )
+                # A malformed post-side-effect result is a server-owned adapter contract
+                # failure. Fail closed and never retry it automatically in this service.
+                transfer_reference = self._validated_export_result(exported)
+                receipt = ArtifactTransferReceipt(
+                    direction=ArtifactTransferDirection.EXPORT,
                     scope=record.scope,
                     artifact_id=record.artifact_id,
                     version=record.version,
-                    logical_path=record.logical_path,
-                    media_type=record.media_type,
                     content_digest=record.content_digest,
-                    content=content,
-                    destination_reference=admission_request.destination_reference,
-                ),
-            )
-            # A malformed post-side-effect result is a server-owned adapter contract
-            # failure. Fail closed and never retry it automatically in this service.
-            transfer_reference = self._validated_export_result(exported)
-            receipt = ArtifactTransferReceipt(
-                direction=ArtifactTransferDirection.EXPORT,
-                scope=record.scope,
-                artifact_id=record.artifact_id,
-                version=record.version,
-                content_digest=record.content_digest,
-                byte_length=record.byte_length,
-                adapter_id=adapter_id,
-                completed_at=self._now(),
-                transfer_reference=transfer_reference,
-            )
-        except BaseException as exception:
-            self._observe_failure(
-                operation=AgentWorkspaceOperation.EXPORT,
-                scope=request.scope,
-                artifact_id=request.artifact_id,
-                context=context,
-                exception=exception,
-                started=started,
-                transfer_direction=ArtifactTransferDirection.EXPORT,
-            )
-            raise
+                    byte_length=record.byte_length,
+                    adapter_id=adapter_id,
+                    completed_at=self._now(),
+                    transfer_reference=transfer_reference,
+                )
+            except BaseException as exception:
+                self._observe_failure(
+                    operation=AgentWorkspaceOperation.EXPORT,
+                    scope=request.scope,
+                    artifact_id=request.artifact_id,
+                    context=context,
+                    exception=exception,
+                    started=started,
+                    transfer_direction=ArtifactTransferDirection.EXPORT,
+                )
+                raise
 
-        # A compliant adapter has already returned post-commit completion evidence.
-        # Observer admission is synchronous and non-blocking, preserving the no-await
-        # post-side-effect rule.
-        self._observe_receipt(
-            operation=AgentWorkspaceOperation.EXPORT,
-            receipt=receipt,
-            context=context,
-            started=started,
-        )
-        return receipt
+            # A compliant adapter has already returned post-commit completion evidence.
+            # Observer admission is synchronous and non-blocking, preserving the no-await
+            # post-side-effect rule.
+            self._observe_receipt(
+                operation=AgentWorkspaceOperation.EXPORT,
+                receipt=receipt,
+                context=context,
+                started=started,
+            )
+            return receipt
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        try:
+            task = self._operations.begin(event=False)
+        except CoreAdmissionSealedError:
+            raise AgentServiceUnavailableError() from None
+        try:
+            yield
+        finally:
+            self._operations.finish(task)
+
+    def request_drain(self) -> None:
+        if self._operations.has_active_lineage():
+            raise ShutdownUnconfirmedError("cannot close workspace service from owned operation")
+        self._operations.seal()
 
     async def close(self) -> None:
         """Close only this boundary; dependency ownership remains server-side."""
-
-        self._closed = True
+        self.request_drain()
+        async with self._close_lock:
+            if self._closed:
+                return
+            await self._operations.seal_and_drain()
+            self._closed = True
 
     def _observe(
         self,
@@ -670,9 +710,18 @@ class AgentWorkspaceService:
         _require_aware(value, label="clock result")
         return value
 
+    @property
+    def quarantined(self) -> bool:
+        return _workspace_quarantined(self._store)
+
+    def _require_not_quarantined(self) -> None:
+        if self.quarantined:
+            raise AgentServiceUnavailableError()
+
     def _ensure_open(self) -> None:
         if self._closed:
             raise AgentServiceUnavailableError()
+        self._require_not_quarantined()
 
     def _require_transfer_adapter(
         self,
@@ -803,8 +852,8 @@ class AgentWorkspaceService:
         except Exception:
             raise AgentCodecError("workspace export result is invalid") from None
 
-    @staticmethod
     def _require_exact_written_record(
+        self,
         record: ArtifactRecord,
         request: ArtifactWriteRequest,
     ) -> None:
@@ -814,15 +863,57 @@ class AgentWorkspaceService:
             or record.scope != request.scope
             or record.artifact_id != request.artifact_id
             or record.logical_path != request.logical_path
+            or record.media_type != request.media_type
+            or record.metadata != request.metadata
+            or record.provenance != request.provenance
+            or record.version.value
+            != (1 if request.expected_version is None else request.expected_version.value + 1)
             or record.content_digest != request.provenance.content_digest
             or record.byte_length != len(request.content)
         ):
             raise AgentCodecError("workspace authoritative result is invalid")
+        self._require_temporal_record(record, require_live=False)
+
+    def _require_temporal_record(
+        self, record: ArtifactRecord, *, require_live: bool, now: datetime | None = None
+    ) -> None:
+        observed_at = self._now() if now is None else now
+        if (
+            record.updated_at > observed_at
+            or record.expires_at - record.updated_at > self._limits.retention.artifact_ttl
+            or (require_live and record.expires_at <= observed_at)
+        ):
+            raise AgentCodecError("workspace authoritative result is invalid")
+
+    def _require_exact_list_result(
+        self, result: ArtifactListResult, request: ArtifactListRequest
+    ) -> None:
+        if (
+            not isinstance(result, ArtifactListResult)
+            or result.scope != request.scope
+            or len(result.artifacts) > min(request.max_results, self._limits.max_list_results)
+        ):
+            raise AgentCodecError("workspace authoritative result is invalid")
+        now = self._now()
+        for record in result.artifacts:
+            self._require_temporal_record(record, require_live=True, now=now)
+            if (
+                record.scope != request.scope
+                or record.status is not ArtifactStatus.ACTIVE
+                or record.logical_path is None
+                or record.byte_length > self._limits.max_artifact_bytes
+                or (
+                    request.prefix is not None
+                    and record.logical_path.value != request.prefix.value
+                    and not record.logical_path.value.startswith(f"{request.prefix.value}/")
+                )
+            ):
+                raise AgentCodecError("workspace authoritative result is invalid")
 
     def _require_exact_read_result(
         self,
         result: ArtifactReadResult,
-        request: ArtifactExportRequest,
+        request: ArtifactReadRequest | ArtifactExportRequest,
     ) -> tuple[ArtifactRecord, bytes]:
         if not isinstance(result, ArtifactReadResult):
             raise AgentCodecError("workspace authoritative result is invalid")
@@ -832,11 +923,17 @@ class AgentWorkspaceService:
             record.status is not ArtifactStatus.ACTIVE
             or record.scope != request.scope
             or record.artifact_id != request.artifact_id
+            or (
+                isinstance(request, ArtifactReadRequest)
+                and request.expected_version is not None
+                and record.version != request.expected_version
+            )
             or record.byte_length != len(content)
             or record.byte_length > self._limits.max_artifact_bytes
             or artifact_content_digest(content) != record.content_digest
         ):
             raise AgentCodecError("workspace authoritative result is invalid")
+        self._require_temporal_record(record, require_live=True)
         return record, content
 
 

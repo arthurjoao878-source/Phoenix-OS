@@ -53,3 +53,7 @@ class RuntimeDeadlineExceededError(PhoenixRuntimeError):
         self.phase = phase
         self.rollback_failures = rollback_failures
         super().__init__(f"runtime {phase.value} deadline exceeded")
+
+
+class ShutdownUnconfirmedError(PhoenixRuntimeError):
+    """A dependent component may still own work; lower resources must remain open."""

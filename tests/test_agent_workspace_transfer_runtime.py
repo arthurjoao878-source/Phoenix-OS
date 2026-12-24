@@ -26,6 +26,7 @@ from phoenix_os.agent import (
 )
 from phoenix_os.policy import SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 _NOW = datetime(2026, 8, 14, tzinfo=UTC)
 _NAMESPACE = WorkspaceNamespace("transfer-runtime")
@@ -558,15 +559,17 @@ async def test_transfer_runtime_shutdown_is_bounded_when_service_suppresses_canc
         await runtime.import_artifact(_import_request(), _CONTEXT)
     await asyncio.wait_for(service.cancelled.wait(), timeout=0.2)
 
-    await asyncio.wait_for(runtime.close(), timeout=0.2)
-
+    try:
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(runtime.close(), timeout=0.2)
+        assert runtime.closed is False
+        assert runtime.running is False
+        assert service.started == 1
+    finally:
+        service.release.set()
+        await asyncio.gather(*runtime._operations)
+        await runtime.close()
     assert runtime.closed is True
-    assert runtime.running is False
-    assert service.started == 1
-
-    service.release.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
 
 
 def test_transfer_runtime_configuration_is_strictly_bounded() -> None:

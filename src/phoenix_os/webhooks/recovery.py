@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import NoReturn
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -188,6 +189,7 @@ class WebhookDeliveryRecovery:
         self._observability = observability
         self._clock = resolved_clock
         self._closed = False
+        self._operations = ServiceOperationDrain(WebhookRecoveryClosedError)
         self._redrives = 0
         self._redrive_denied = 0
         self._redrive_rejected = 0
@@ -214,67 +216,68 @@ class WebhookDeliveryRecovery:
     ) -> WebhookRedriveResult:
         """Schedule one protected explicit retry without rewriting attempt history."""
 
-        self._ensure_open()
-        if not isinstance(delivery_id, UUID):
-            raise TypeError("webhook delivery id must be UUID")
-        if not isinstance(context, SecurityContext):
-            raise TypeError("webhook redrive context must be SecurityContext")
-        await self._authorize_redrive(context)
+        with self._operations.operation():
+            self._ensure_open()
+            if not isinstance(delivery_id, UUID):
+                raise TypeError("webhook delivery id must be UUID")
+            if not isinstance(context, SecurityContext):
+                raise TypeError("webhook redrive context must be SecurityContext")
+            await self._authorize_redrive(context)
 
-        current = await self._deliveries.get(delivery_id)
-        if current is None:
-            raise WebhookDeliveryNotFoundError("webhook delivery was not found")
-        if not current.redrive_eligible:
-            await self._reject_redrive("delivery_not_eligible")
+            current = await self._deliveries.get(delivery_id)
+            if current is None:
+                raise WebhookDeliveryNotFoundError("webhook delivery was not found")
+            if not current.redrive_eligible:
+                await self._reject_redrive("delivery_not_eligible")
 
-        subscription = await self._subscriptions.get(current.subscription_id)
-        if subscription is None:
-            await self._reject_redrive("subscription_missing")
-        if not subscription.deliverable:
-            await self._reject_redrive("subscription_inactive")
+            subscription = await self._subscriptions.get(current.subscription_id)
+            if subscription is None:
+                await self._reject_redrive("subscription_missing")
+            if not subscription.deliverable:
+                await self._reject_redrive("subscription_inactive")
 
-        now = self._now()
-        requested = (
-            now
-            if scheduled_at is None
-            else _as_utc(
-                scheduled_at,
-                "webhook redrive scheduled_at",
+            now = self._now()
+            requested = (
+                now
+                if scheduled_at is None
+                else _as_utc(
+                    scheduled_at,
+                    "webhook redrive scheduled_at",
+                )
             )
-        )
-        last_attempt = current.attempts[-1]
-        minimum = max(current.updated_at, last_attempt.finished_at) + timedelta(microseconds=1)
-        next_attempt_at = max(now, requested, minimum)
-        updated_at = max(now, current.updated_at)
+            last_attempt = current.attempts[-1]
+            minimum = max(current.updated_at, last_attempt.finished_at) + timedelta(microseconds=1)
+            next_attempt_at = max(now, requested, minimum)
+            updated_at = max(now, current.updated_at)
 
-        replacement = replace(
-            current,
-            status=WebhookDeliveryStatus.RETRYING,
-            updated_at=updated_at,
-            current_attempt=None,
-            in_flight_at=None,
-            next_attempt_at=next_attempt_at,
-            terminal_at=None,
-            revision=current.revision + 1,
-        )
-        try:
-            replacement = await self._deliveries.replace(
-                replacement,
-                expected_revision=current.revision,
+            replacement = replace(
+                current,
+                status=WebhookDeliveryStatus.RETRYING,
+                updated_at=updated_at,
+                current_attempt=None,
+                in_flight_at=None,
+                next_attempt_at=next_attempt_at,
+                terminal_at=None,
+                revision=current.revision + 1,
             )
-        except WebhookDeliveryConflictError:
-            await self._increment(conflicts=1)
-            raise
+            try:
+                replacement = await self._deliveries.replace(
+                    replacement,
+                    expected_revision=current.revision,
+                )
+            except WebhookDeliveryConflictError:
+                await self._increment(conflicts=1)
+                raise
 
-        await self._increment(redrives=1)
-        await self._signal_redrive(replacement, subscription, context)
-        return WebhookRedriveResult(
-            delivery_id=replacement.id,
-            status=replacement.status,
-            completed_attempts=replacement.completed_attempts,
-            next_attempt_at=next_attempt_at,
-            revision=replacement.revision,
-        )
+            await self._increment(redrives=1)
+            await self._signal_redrive(replacement, subscription, context)
+            return WebhookRedriveResult(
+                delivery_id=replacement.id,
+                status=replacement.status,
+                completed_attempts=replacement.completed_attempts,
+                next_attempt_at=next_attempt_at,
+                revision=replacement.revision,
+            )
 
     async def recover_in_flight(
         self,
@@ -283,19 +286,20 @@ class WebhookDeliveryRecovery:
     ) -> WebhookRecoveryBatch:
         """Recover one bounded deterministic batch of interrupted in-flight attempts."""
 
-        self._ensure_open()
-        resolved_limit = DEFAULT_WEBHOOK_RECOVERY_BATCH_SIZE if limit is None else limit
-        if type(resolved_limit) is not int:
-            raise TypeError("webhook recovery limit must be an integer")
-        if not 1 <= resolved_limit <= MAX_WEBHOOK_RECOVERY_BATCH_SIZE:
-            raise ValueError("webhook recovery limit is outside supported bounds")
+        with self._operations.operation():
+            self._ensure_open()
+            resolved_limit = DEFAULT_WEBHOOK_RECOVERY_BATCH_SIZE if limit is None else limit
+            if type(resolved_limit) is not int:
+                raise TypeError("webhook recovery limit must be an integer")
+            if not 1 <= resolved_limit <= MAX_WEBHOOK_RECOVERY_BATCH_SIZE:
+                raise ValueError("webhook recovery limit is outside supported bounds")
 
-        interrupted = await self._interrupted_deliveries(resolved_limit)
-        results: list[WebhookRecoveryResult] = []
-        for delivery in interrupted:
-            results.append(await self._recover_one(delivery.id))
-        await self._increment(recovery_batches=1)
-        return WebhookRecoveryBatch(tuple(results))
+            interrupted = await self._interrupted_deliveries(resolved_limit)
+            results: list[WebhookRecoveryResult] = []
+            for delivery in interrupted:
+                results.append(await self._recover_one(delivery.id))
+            await self._increment(recovery_batches=1)
+            return WebhookRecoveryBatch(tuple(results))
 
     async def snapshot(self) -> WebhookRecoverySnapshot:
         async with self._lock:
@@ -315,6 +319,9 @@ class WebhookDeliveryRecovery:
             )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             self._closed = True
 

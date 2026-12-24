@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from phoenix_os._core_operation_drain import CoreAdmissionSealedError, CoreOperationDrain
 from phoenix_os.events.contracts import (
     DispatchFailure,
     DispatchReport,
@@ -41,11 +42,65 @@ class EventBus:
         self._handlers: dict[UUID, _RegisteredHandler] = {}
         self._sequence = 0
         self._closed = False
+        self._closing = False
         self._lock = asyncio.Lock()
+        self._active_tasks: dict[asyncio.Task[object], int] = {}
+        self._core_drain: CoreOperationDrain | None = None
+        self._drained = asyncio.Event()
+        self._drained.set()
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def closing(self) -> bool:
+        return self._closing and not self._closed
+
+    @property
+    def publications_sealed(self) -> bool:
+        return (
+            self._closing
+            or self._closed
+            or (self._core_drain is not None and self._core_drain.sealed)
+        )
+
+    def _require_drain_bindable(self) -> None:
+        if self._core_drain is not None or self._active_tasks or self._closing or self._closed:
+            raise RuntimeError("core resource is not available for runtime ownership")
+
+    def _bind_core_drain(self, drain: CoreOperationDrain) -> None:
+        self._require_drain_bindable()
+        self._core_drain = drain
+
+    def active_in_current_task(self) -> bool:
+        return asyncio.current_task() in self._active_tasks
+
+    def _begin_operation(self) -> asyncio.Task[object]:
+        self._ensure_open()
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("operation requires an asyncio task")
+        if self._core_drain is not None:
+            try:
+                self._core_drain.begin(event=True)
+            except CoreAdmissionSealedError as exc:
+                raise BusClosedError("runtime core admission is sealed") from exc
+        self._active_tasks[task] = self._active_tasks.get(task, 0) + 1
+        self._drained.clear()
+        return task
+
+    def _finish_operation(self, task: asyncio.Task[object]) -> None:
+        # No await: cancellation cannot interrupt accounting.
+        depth = self._active_tasks[task]
+        if depth == 1:
+            del self._active_tasks[task]
+        else:
+            self._active_tasks[task] = depth - 1
+        if not self._active_tasks:
+            self._drained.set()
+        if self._core_drain is not None:
+            self._core_drain.finish(task)
 
     async def subscribe(
         self,
@@ -90,37 +145,41 @@ class EventBus:
     ) -> DispatchReport:
         self._ensure_open()
         handlers = await self._snapshot(event.name)
-        failures: list[DispatchFailure] = []
-        delivered = 0
+        owner = self._begin_operation()
+        try:
+            failures: list[DispatchFailure] = []
+            delivered = 0
 
-        for registered in handlers:
-            if registered.once:
-                await self._remove_if_present(registered.subscription.id)
+            for registered in handlers:
+                if registered.once:
+                    await self._remove_if_present(registered.subscription.id)
 
-            try:
-                result = registered.handler(event)
-                if inspect.isawaitable(result):
-                    await result
-                delivered += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                failures.append(
-                    DispatchFailure(
-                        subscription=registered.subscription,
-                        exception=exception,
+                try:
+                    result = registered.handler(event)
+                    if inspect.isawaitable(result):
+                        await result
+                    delivered += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exception:
+                    failures.append(
+                        DispatchFailure(
+                            subscription=registered.subscription,
+                            exception=exception,
+                        )
                     )
-                )
 
-        report = DispatchReport(
-            event=event,
-            matched=len(handlers),
-            delivered=delivered,
-            failures=tuple(failures),
-        )
-        if failures and error_policy is ErrorPolicy.RAISE:
-            raise EventDispatchError(report)
-        return report
+            report = DispatchReport(
+                event=event,
+                matched=len(handlers),
+                delivered=delivered,
+                failures=tuple(failures),
+            )
+            if failures and error_policy is ErrorPolicy.RAISE:
+                raise EventDispatchError(report)
+            return report
+        finally:
+            self._finish_operation(owner)
 
     async def emit(
         self,
@@ -144,12 +203,30 @@ class EventBus:
         return await self.publish(event, error_policy=error_policy)
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        if self._core_drain is not None and not self._core_drain.lifecycle_owned_by_current_task():
+            raise BusClosedError("runtime owns core resource shutdown")
+        # Reject reentrant close rather than awaiting this task's own work.
+        if self.active_in_current_task() or (
+            self._core_drain is not None and self._core_drain.active_in_current_task()
+        ):
+            raise BusClosedError("cannot close event bus from an active operation")
         async with self._lock:
+            if self._closed:
+                return
+            self._closing = True
+        # Cancellation leaves admission sealed; another caller can retry.
+        await self._drained.wait()
+        async with self._lock:
+            if self._closed:
+                return
             self._handlers.clear()
             self._closed = True
 
     async def _snapshot(self, event_name: str) -> tuple[_RegisteredHandler, ...]:
         async with self._lock:
+            self._ensure_open()
             matching = [
                 item
                 for item in self._handlers.values()
@@ -163,5 +240,5 @@ class EventBus:
             self._handlers.pop(subscription_id, None)
 
     def _ensure_open(self) -> None:
-        if self._closed:
-            raise BusClosedError("event bus is closed")
+        if self._closing or self._closed:
+            raise BusClosedError("event bus is closing or closed")

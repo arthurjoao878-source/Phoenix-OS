@@ -684,6 +684,7 @@ controlled development-checkout workspace mutation while preserving the existing
 authority boundaries:
 
 - [Migrate v0.38.0 deployments to v0.39.0 usable real-task operation and controlled workspace mutation](docs/migrations/v0.38.0-to-v0.39.0-usable-real-task-operation-and-controlled-workspace-mutation.md)
+- [Review the RFC-0039 threat model and invariants](docs/security/RFC-0039-usable-real-task-operation-threat-model-review.md)
 
 RFC-0039 remains Proposed until the final release gate and separately invoked official-wheel
 real-provider dogfood are green. Ordinary CI remains deterministic and network-free.

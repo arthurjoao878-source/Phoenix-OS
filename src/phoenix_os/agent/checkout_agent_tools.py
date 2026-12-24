@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Protocol, cast, runtime_checkable
 
@@ -21,6 +21,7 @@ from phoenix_os.agent.checkout_workspace import (
     CheckoutFileSnapshot,
     CheckoutListResult,
     CheckoutReadResult,
+    CheckoutTargetUnavailableError,
     RegisteredDevelopmentCheckout,
     RegisteredDevelopmentCheckoutAdapter,
     canonical_checkout_logical_path,
@@ -53,6 +54,7 @@ CHECKOUT_READ_TOOL_ID = ToolId("workspace.read")
 CHECKOUT_TOOL_RESOLVER_ID = "development-checkout-resource"
 CHECKOUT_TOOL_ADAPTER_ID = "development-checkout-read"
 CHECKOUT_TOOL_MAX_INPUT_BYTES = 8_192
+CHECKOUT_UNAVAILABLE_KEY = "unavailable"
 CHECKOUT_LIST_TOOL_MAX_OUTPUT_BYTES = 262_144
 CHECKOUT_READ_TOOL_MAX_OUTPUT_BYTES = 2_097_152
 CHECKOUT_READ_BASE64_CHUNK_CHARS = 65_536
@@ -78,6 +80,29 @@ def checkout_tool_surface_resource(registration: RegisteredDevelopmentCheckout) 
 
     _require_registration(registration)
     return f"development-checkout:{registration.workspace_id}/generation:{registration.generation}"
+
+
+def is_checkout_target_unavailable(
+    registration_prefixes: Sequence[str] | None,
+    arguments: Mapping[str, AgentJsonInput],
+    output: Mapping[str, AgentJsonInput] | None,
+) -> bool:
+    """Recognize only the exact content-free answer for this invocation's own target."""
+
+    if output is None or set(output) != {CHECKOUT_UNAVAILABLE_KEY}:
+        return False
+    answer = output[CHECKOUT_UNAVAILABLE_KEY]
+    requested = arguments.get("logical_path", arguments.get("prefix"))
+    if (
+        not isinstance(answer, Mapping)
+        or set(answer) != {"requested", "readable_prefixes"}
+        or not isinstance(requested, str)
+        or answer["requested"] != requested
+    ):
+        return False
+    return registration_prefixes is None or answer["readable_prefixes"] == tuple(
+        registration_prefixes[:MAX_CHECKOUT_LIST_ENTRIES]
+    )
 
 
 def checkout_integrated_binding_id(registration: RegisteredDevelopmentCheckout) -> str:
@@ -263,12 +288,16 @@ class CheckoutToolAdapter:
         if not isinstance(context, SecurityContext):
             raise TypeError("context must be SecurityContext")
         self._validate_request_binding(request)
-        if self._tool_id == CHECKOUT_LIST_TOOL_ID:
-            output = await self._list(request, context)
-            maximum = CHECKOUT_LIST_TOOL_MAX_OUTPUT_BYTES
-        else:
-            output = await self._read(request, context)
-            maximum = CHECKOUT_READ_TOOL_MAX_OUTPUT_BYTES
+        try:
+            if self._tool_id == CHECKOUT_LIST_TOOL_ID:
+                maximum = CHECKOUT_LIST_TOOL_MAX_OUTPUT_BYTES
+                output = await self._list(request, context)
+            else:
+                maximum = CHECKOUT_READ_TOOL_MAX_OUTPUT_BYTES
+                output = await self._read(request, context)
+        except CheckoutTargetUnavailableError:
+            # One uniform answer: it never tells a missing target from a protected one.
+            output = self._unavailable(request)
         frozen_output = freeze_agent_json_object(output)
         if len(canonical_agent_json_bytes(frozen_output)) > maximum:
             raise ToolExecutionError()
@@ -283,12 +312,40 @@ class CheckoutToolAdapter:
         if request.resolved_resource != expected:
             raise ToolExecutionError()
 
+    def _unavailable(self, request: ToolInvocationRequest) -> Mapping[str, AgentJsonInput]:
+        key = "prefix" if self._tool_id == CHECKOUT_LIST_TOOL_ID else "logical_path"
+        return {
+            CHECKOUT_UNAVAILABLE_KEY: {
+                "requested": request.arguments[key],
+                "readable_prefixes": list(
+                    self._registration.read_prefixes[:MAX_CHECKOUT_LIST_ENTRIES]
+                ),
+            }
+        }
+
+    def _target_argument(self, request: ToolInvocationRequest, key: str) -> str:
+        """Refuse a target outside the registration before policy or filesystem access."""
+
+        value = request.arguments.get(key)
+        if not isinstance(value, str):
+            raise ToolExecutionError()
+        try:
+            canonical = canonical_checkout_logical_path(value)
+        except ValueError:
+            raise CheckoutTargetUnavailableError() from None
+        if not any(
+            canonical == prefix or canonical.startswith(prefix + "/")
+            for prefix in self._registration.read_prefixes
+        ):
+            raise CheckoutTargetUnavailableError()
+        return canonical
+
     async def _list(
         self,
         request: ToolInvocationRequest,
         context: SecurityContext,
     ) -> Mapping[str, AgentJsonInput]:
-        prefix = _logical_path_argument(request.arguments, "prefix")
+        prefix = self._target_argument(request, "prefix")
         max_entries = _optional_max_entries(request.arguments)
         await self._authorizer.authorize_list(
             CheckoutListAuthorizationRequest(
@@ -309,9 +366,9 @@ class CheckoutToolAdapter:
         request: ToolInvocationRequest,
         context: SecurityContext,
     ) -> Mapping[str, AgentJsonInput]:
-        logical_path = _logical_path_argument(request.arguments, "logical_path")
         limit_provider = self._read_byte_limit_provider
         try:
+            logical_path = self._target_argument(request, "logical_path")
             await self._authorizer.authorize_read(
                 CheckoutReadAuthorizationRequest(
                     run_id=request.run_id,
@@ -384,14 +441,10 @@ def _descriptor(tool_id: ToolId) -> ToolDescriptor:
                         max_items=MAX_CHECKOUT_LIST_ENTRIES,
                     ),
                     "excluded_count": _non_negative_integer(),
+                    CHECKOUT_UNAVAILABLE_KEY: _unavailable_schema(),
                 },
-                required={
-                    "workspace_id",
-                    "registration_generation",
-                    "prefix",
-                    "entries",
-                    "excluded_count",
-                },
+                # Either the full listing or only the unavailable answer; the adapter and
+                # the result provenance check enforce the exact shape.
             )
         )
         name = "List development checkout"
@@ -414,12 +467,10 @@ def _descriptor(tool_id: ToolId) -> ToolDescriptor:
                         items=_string(max_length=CHECKOUT_READ_BASE64_CHUNK_CHARS),
                         max_items=MAX_CHECKOUT_READ_BASE64_CHUNKS,
                     ),
+                    CHECKOUT_UNAVAILABLE_KEY: _unavailable_schema(),
                 },
-                required={
-                    "snapshot",
-                    "content_encoding",
-                    "content_base64_chunks",
-                },
+                # Either the full read or only the unavailable answer; durable evidence and
+                # the result provenance check enforce the exact shape.
             )
         )
         name = "Read development checkout"
@@ -447,6 +498,20 @@ def _descriptor(tool_id: ToolId) -> ToolDescriptor:
             "surface": "development-checkout",
             "downstream_action": str(tool_id),
         },
+    )
+
+
+def _unavailable_schema() -> ToolSchema:
+    return _object(
+        {
+            "requested": _logical_path_schema(),
+            "readable_prefixes": ToolSchema(
+                kind=ToolSchemaType.ARRAY,
+                items=_logical_path_schema(),
+                max_items=MAX_CHECKOUT_LIST_ENTRIES,
+            ),
+        },
+        required={"requested", "readable_prefixes"},
     )
 
 
@@ -541,19 +606,6 @@ def _validate_read_result(
         or snapshot.byte_length != len(result.text.encode("utf-8"))
     ):
         raise ToolExecutionError()
-
-
-def _logical_path_argument(
-    arguments: Mapping[str, AgentJsonInput],
-    key: str,
-) -> str:
-    value = arguments.get(key)
-    if not isinstance(value, str):
-        raise ToolExecutionError()
-    try:
-        return canonical_checkout_logical_path(value)
-    except (TypeError, ValueError):
-        raise ToolExecutionError() from None
 
 
 def _optional_max_entries(arguments: Mapping[str, AgentJsonInput]) -> int:

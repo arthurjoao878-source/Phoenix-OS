@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from phoenix_os.agent.checkout_read_context import ReadContextStore
 from phoenix_os.agent.durable_administration import (
     DurableAdministrationConfiguration,
     DurableMachineAdministrationGuard,
@@ -83,6 +84,7 @@ from phoenix_os.agent.durable_worker import (
 from phoenix_os.audit import AuditLedger
 from phoenix_os.policy import SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 def _utc_now() -> datetime:
@@ -104,6 +106,7 @@ class DurableStorageLifecycle:
             raise TypeError("lease_manager must implement DurableLeaseManager")
         self._store = store
         self._lease_manager = lease_manager
+        self._shutdown: asyncio.Task[None] | None = None
 
     async def start(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
@@ -119,23 +122,22 @@ class DurableStorageLifecycle:
         await self.close()
 
     async def close(self) -> None:
-        """Close storage and leases even when Runtime construction never completed."""
+        if self._shutdown is None:
+            self._shutdown = asyncio.create_task(self._close_owned())
+            self._shutdown.add_done_callback(_consume_shutdown)
+        await asyncio.shield(self._shutdown)
 
-        failure: BaseException | None = None
+    async def _close_owned(self) -> None:
         try:
             await self._store.close()
+            await self._lease_manager.close()
         except (Exception, asyncio.CancelledError) as exception:
-            failure = exception
+            raise ShutdownUnconfirmedError("durable storage shutdown not confirmed") from exception
 
-        if not self._lease_manager.closed:
-            try:
-                await self._lease_manager.close()
-            except (Exception, asyncio.CancelledError) as exception:
-                if failure is None:
-                    failure = exception
 
-        if failure is not None:
-            raise failure
+def _consume_shutdown(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
 
 
 class DurableRecoveryLifecycle:
@@ -200,24 +202,14 @@ class DurableRetentionLifecycle:
         await self.close()
 
     async def close(self) -> None:
-        """Close cleanup admission before closing the retention worker."""
-
-        failure: BaseException | None = None
-
-        if self._cleanup_administration is not None:
-            try:
-                await self._cleanup_administration.close()
-            except (Exception, asyncio.CancelledError) as exception:
-                failure = exception
-
         try:
+            if self._cleanup_administration is not None:
+                await self._cleanup_administration.close()
             await self._worker.close()
         except (Exception, asyncio.CancelledError) as exception:
-            if failure is None:
-                failure = exception
-
-        if failure is not None:
-            raise failure
+            raise ShutdownUnconfirmedError(
+                "durable retention shutdown not confirmed"
+            ) from exception
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,9 +277,12 @@ class DurableAgentRuntimeStack:
         lease_renewal_interval: timedelta | None = None,
         pre_submit_validator: DurableToolPreSubmitValidator | None = None,
         result_metadata_projector_factory: DurableToolResultMetadataProjectorFactory | None = None,
+        read_context_utf8: bool = False,
         clock: Callable[[], datetime] = _utc_now,
     ) -> DurableAgentToolExecutionDriver:
         """Compose live durable tool execution without taking lease ownership."""
+        if type(read_context_utf8) is not bool:
+            raise TypeError("read_context_utf8 must be a boolean")
 
         if not isinstance(lease, DurableLease):
             raise TypeError("lease must be DurableLease")
@@ -307,12 +302,21 @@ class DurableAgentRuntimeStack:
             lease_renewal_interval=lease_renewal_interval,
             clock=clock,
         )
+        context_store = None
+        if read_context_utf8:
+            if (
+                not isinstance(self.store, ReadContextStore)
+                or self.store.lease_manager is not self.lease_manager
+            ):
+                raise ValueError("read context requires the exact store-owned lease manager")
+            context_store = self.store
         return DurableAgentToolExecutionDriver(
             binding_provider=binding_provider,
             recorder=recorder,
             lease_keepalive_factory=keepalive_factory,
             pre_submit_validator=pre_submit_validator,
             result_metadata_projector_factory=result_metadata_projector_factory,
+            read_context_store=context_store,
             clock=clock,
         )
 
@@ -334,36 +338,16 @@ class DurableAgentRuntimeStack:
         return factory
 
     async def close(self) -> None:
-        """Rollback composed durable resources in reverse lifecycle order."""
-
-        failure: BaseException | None = None
-
-        if self.reconciliation_administration is not None:
-            try:
+        """Do not close resources below an unconfirmed dependent shutdown."""
+        try:
+            if self.reconciliation_administration is not None:
                 await self.reconciliation_administration.close()
-            except (Exception, asyncio.CancelledError) as exception:
-                failure = exception
-
-        if self.retention_lifecycle is not None:
-            try:
+            if self.retention_lifecycle is not None:
                 await self.retention_lifecycle.close()
-            except (Exception, asyncio.CancelledError) as exception:
-                failure = exception
-
-        try:
             await self.recovery_lifecycle.close()
-        except (Exception, asyncio.CancelledError) as exception:
-            if failure is None:
-                failure = exception
-
-        try:
             await self.storage_lifecycle.close()
         except (Exception, asyncio.CancelledError) as exception:
-            if failure is None:
-                failure = exception
-
-        if failure is not None:
-            raise failure
+            raise ShutdownUnconfirmedError("durable stack shutdown not confirmed") from exception
 
 
 def create_durable_agent_runtime_stack(
@@ -504,6 +488,7 @@ def create_durable_agent_runtime_stack(
 
     attempt_recorder = StoreBackedDurableExecutionAttemptRecorder(
         store=store,
+        lease_manager=lease_manager,
         metadata_projector=metadata_projector,
     )
 

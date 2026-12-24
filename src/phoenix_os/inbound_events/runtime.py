@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import Protocol
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain, SubsystemServiceDrain
 from phoenix_os.audit import AuditLedger
 from phoenix_os.control_plane.service_account_authentication import (
     ControlPlaneServiceAccountAuthentication,
@@ -76,6 +78,7 @@ from phoenix_os.policy import (
     PrincipalType,
     SecurityContext,
 )
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 from phoenix_os.secrets import SecretsManager
 
 type InboundRuntimeCloseOperation = Awaitable[None]
@@ -205,6 +208,7 @@ class InboundRuntimeIngress:
         self._routes: Mapping[str, InboundHttpRoute] = MappingProxyType({})
         self._adapter: InboundHttpAdapter | None = None
         self._closed = False
+        self._operations = ServiceOperationDrain(InboundRuntimeStateError)
         self._lock = asyncio.Lock()
 
     @property
@@ -241,64 +245,78 @@ class InboundRuntimeIngress:
                 {"error": "not_found"},
                 {"Cache-Control": "no-store"},
             )
-        return await adapter.dispatch(
-            method=method,
-            path=path,
-            query=query,
-            headers=headers,
-            body=body,
-            transport_context=transport_context,
-        )
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._operations.operation())
+            except InboundRuntimeStateError:
+                return (
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"error": "service_unavailable"},
+                    {"Cache-Control": "no-store"},
+                )
+            return await adapter.dispatch(
+                method=method,
+                path=path,
+                query=query,
+                headers=headers,
+                body=body,
+                transport_context=transport_context,
+            )
 
     async def load(
         self,
         sources: tuple[InboundEventSource, ...],
     ) -> None:
-        async with self._lock:
-            self._ensure_open()
-            routes = {
-                inbound_http_path(source): InboundHttpRoute(
-                    source,
-                    self._gateway,
-                )
-                for source in sources
-                if source.accepting
-            }
-            if len(routes) != sum(source.accepting for source in sources):
-                raise ValueError("inbound Runtime sources contain duplicate routes")
-            self._publish(routes)
+        with self._operations.operation():
+            async with self._lock:
+                self._ensure_open()
+                routes = {
+                    inbound_http_path(source): InboundHttpRoute(
+                        source,
+                        self._gateway,
+                    )
+                    for source in sources
+                    if source.accepting
+                }
+                if len(routes) != sum(source.accepting for source in sources):
+                    raise ValueError("inbound Runtime sources contain duplicate routes")
+                self._publish(routes)
 
     async def source_changed(
         self,
         previous: InboundEventSource | None,
         current: InboundEventSource,
     ) -> None:
-        if previous is not None and previous.id != current.id:
-            raise ValueError("inbound Runtime route update changed source identity")
-        async with self._lock:
-            self._ensure_open()
-            routes = dict(self._routes)
-            if previous is not None:
-                routes.pop(
-                    inbound_http_path(previous),
-                    None,
-                )
-            else:
-                for path, route in tuple(routes.items()):
-                    if route.source.id == current.id:
-                        del routes[path]
-            if current.accepting:
-                path = inbound_http_path(current)
-                existing = routes.get(path)
-                if existing is not None and existing.source.id != current.id:
-                    raise ValueError("inbound Runtime route name is already registered")
-                routes[path] = InboundHttpRoute(
-                    current,
-                    self._gateway,
-                )
-            self._publish(routes)
+        with self._operations.operation():
+            if previous is not None and previous.id != current.id:
+                raise ValueError("inbound Runtime route update changed source identity")
+            async with self._lock:
+                self._ensure_open()
+                routes = dict(self._routes)
+                if previous is not None:
+                    routes.pop(
+                        inbound_http_path(previous),
+                        None,
+                    )
+                else:
+                    for path, route in tuple(routes.items()):
+                        if route.source.id == current.id:
+                            del routes[path]
+                if current.accepting:
+                    path = inbound_http_path(current)
+                    existing = routes.get(path)
+                    if existing is not None and existing.source.id != current.id:
+                        raise ValueError("inbound Runtime route name is already registered")
+                    routes[path] = InboundHttpRoute(
+                        current,
+                        self._gateway,
+                    )
+                self._publish(routes)
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._lock:
             if self._closed:
                 return
@@ -411,14 +429,36 @@ class InboundRuntimeOwner:
         self._recovered_events = 0
         self._recovery_batches = 0
         self._resources_closed = False
+        self._confirmed_closures: set[str] = set()
+        self._close_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
+        self._subsystem_drain = SubsystemServiceDrain(
+            self.owned_operation_drains(), InboundRuntimeStateError
+        )
 
     @property
     def state(self) -> InboundRuntimeState:
         return self._state
 
+    @property
+    def construction_cleanup_pending(self) -> bool:
+        return not self._resources_closed
+
+    def owned_operation_drains(self) -> tuple[ServiceOperationDrain, ...]:
+        return (
+            self._publisher._operations,
+            self._recovery._operations,
+            self._ingress._operations,
+            self._manager._operations,
+        )
+
+    @property
+    def startup_cleanup_pending(self) -> bool:
+        return self._state is InboundRuntimeState.FAILED and not self._resources_closed
+
     async def start(self, context: object = None) -> None:
         del context
+        self._subsystem_drain.ensure_bound()
         async with self._state_lock:
             if self._state is not InboundRuntimeState.CREATED:
                 raise InboundRuntimeStateError(
@@ -443,13 +483,17 @@ class InboundRuntimeOwner:
                 self._recovered_events += batch.considered
                 if batch.considered < self._recovery_batch_size:
                     break
-        except BaseException:
+        except asyncio.CancelledError:
+            # The caller retains ownership of cleanup; do not detach it.
+            self._state = InboundRuntimeState.FAILED
+            raise
+        except Exception:
+            self._state = InboundRuntimeState.FAILED
             try:
-                await asyncio.shield(self._close_resources())
-            except BaseException:
+                await self._close_resources()
+            except Exception:
+                # Preserve the startup error. Pending cleanup is observable.
                 pass
-            async with self._state_lock:
-                self._state = InboundRuntimeState.FAILED
             raise
 
         async with self._state_lock:
@@ -457,6 +501,8 @@ class InboundRuntimeOwner:
 
     async def stop(self, context: object = None) -> None:
         del context
+        if not self._resources_closed:
+            self._subsystem_drain.require_shutdown_caller()
         async with self._state_lock:
             if self._state is InboundRuntimeState.STOPPED:
                 return
@@ -493,34 +539,87 @@ class InboundRuntimeOwner:
             )
 
     async def _close_resources(self) -> None:
-        if self._resources_closed:
-            return
-        self._resources_closed = True
-        first_error: Exception | None = None
-
-        async def close(
-            operation: InboundRuntimeCloseOperation,
-        ) -> None:
-            nonlocal first_error
-            try:
-                await operation
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                if first_error is None:
-                    first_error = exception
-
-        await close(self._ingress.close())
-        await close(self._limiter.close())
-        await close(self._publisher.close())
-        await close(self._manager.close())
-        await close(self._recovery.close())
-        await close(self._events.close())
-        await close(self._replay.close())
-        await close(self._sources.close())
-
-        if first_error is not None:
-            raise RuntimeError("inbound Runtime resource shutdown failed") from first_error
+        # Never report closure on entry. Preserve confirmed progress and stop
+        # at the first unresolved dependency. A retry resumes at that step.
+        async with self._close_lock:
+            if self._resources_closed:
+                return
+            async with self._subsystem_drain.shutdown():
+                if "ingress" not in self._confirmed_closures:
+                    try:
+                        await self._ingress.close()
+                        if not self._ingress.closed:
+                            raise ShutdownUnconfirmedError("ingress closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("ingress closure unconfirmed") from exc
+                    self._confirmed_closures.add("ingress")
+                if "limiter" not in self._confirmed_closures:
+                    try:
+                        await self._limiter.close()
+                        if not self._limiter.closed:
+                            raise ShutdownUnconfirmedError("limiter closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("limiter closure unconfirmed") from exc
+                    self._confirmed_closures.add("limiter")
+                if "publisher" not in self._confirmed_closures:
+                    try:
+                        await self._publisher.close()
+                        if not self._publisher.closed:
+                            raise ShutdownUnconfirmedError("publisher closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("publisher closure unconfirmed") from exc
+                    self._confirmed_closures.add("publisher")
+                if "manager" not in self._confirmed_closures:
+                    try:
+                        await self._manager.close()
+                        if not self._manager.closed:
+                            raise ShutdownUnconfirmedError("manager closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("manager closure unconfirmed") from exc
+                    self._confirmed_closures.add("manager")
+                if "recovery" not in self._confirmed_closures:
+                    try:
+                        await self._recovery.close()
+                        if not self._recovery.closed:
+                            raise ShutdownUnconfirmedError("recovery closure unconfirmed")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("recovery closure unconfirmed") from exc
+                    self._confirmed_closures.add("recovery")
+                if "events" not in self._confirmed_closures:
+                    try:
+                        await self._events.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("events closure unconfirmed") from exc
+                    self._confirmed_closures.add("events")
+                if "replay" not in self._confirmed_closures:
+                    try:
+                        await self._replay.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("replay closure unconfirmed") from exc
+                    self._confirmed_closures.add("replay")
+                if "sources" not in self._confirmed_closures:
+                    try:
+                        await self._sources.close()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise ShutdownUnconfirmedError("sources closure unconfirmed") from exc
+                    self._confirmed_closures.add("sources")
+                self._resources_closed = True
 
 
 @dataclass(frozen=True, slots=True)

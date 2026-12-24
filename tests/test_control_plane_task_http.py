@@ -117,7 +117,9 @@ class _Administration:
         profile_name: str,
         workspace_name: str,
         task_text: str,
+        require_read: str | None = None,
     ) -> TaskStatusSummary:
+        assert require_read is None
         assert authentication.operator_id == _OPERATOR_ID
         self.calls.append(("run", (profile_name, workspace_name, task_text)))
         return _summary()

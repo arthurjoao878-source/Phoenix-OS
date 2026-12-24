@@ -8,10 +8,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from types import MappingProxyType
 from typing import Protocol
 from uuid import UUID
 
+from phoenix_os._service_operation_drain import ServiceOperationDrain
 from phoenix_os.audit import (
     AuditCategory,
     AuditEvent,
@@ -316,6 +318,7 @@ class WebhookDispatcher:
         self._lane_lock = asyncio.Lock()
         self._counter_lock = asyncio.Lock()
         self._closed = False
+        self._operations = ServiceOperationDrain(WebhookDispatcherClosedError)
         self._batches = 0
         self._considered = 0
         self._claimed = 0
@@ -341,86 +344,92 @@ class WebhookDispatcher:
     async def dispatch_due(self, *, limit: int | None = None) -> WebhookDispatchBatch:
         """Dispatch one bounded, deterministically ordered batch of due deliveries."""
 
-        self._ensure_open()
-        resolved_limit = self._config.batch_size if limit is None else limit
-        if type(resolved_limit) is not int:
-            raise TypeError("webhook dispatch limit must be an integer")
-        if not 1 <= resolved_limit <= MAX_WEBHOOK_DISPATCH_BATCH_SIZE:
-            raise ValueError("webhook dispatch limit is outside supported bounds")
-        due = await self._due_deliveries(self._now(), resolved_limit)
-        if not due:
+        with self._operations.operation():
+            self._ensure_open()
+            resolved_limit = self._config.batch_size if limit is None else limit
+            if type(resolved_limit) is not int:
+                raise TypeError("webhook dispatch limit must be an integer")
+            if not 1 <= resolved_limit <= MAX_WEBHOOK_DISPATCH_BATCH_SIZE:
+                raise ValueError("webhook dispatch limit is outside supported bounds")
+            due = await self._due_deliveries(self._now(), resolved_limit)
+            if not due:
+                await self._increment(batches=1)
+                return WebhookDispatchBatch(())
+            results = await self._operations.batch(partial(self.dispatch, item.id) for item in due)
             await self._increment(batches=1)
-            return WebhookDispatchBatch(())
-        results = await asyncio.gather(*(self.dispatch(item.id) for item in due))
-        await self._increment(batches=1)
-        return WebhookDispatchBatch(tuple(results))
+            return WebhookDispatchBatch(tuple(results))
 
     async def dispatch(self, delivery_id: UUID) -> WebhookDispatchResult:
         """Attempt one due delivery while enforcing all concurrency and lifecycle guards."""
 
-        self._ensure_open()
-        if not isinstance(delivery_id, UUID):
-            raise TypeError("webhook delivery id must be UUID")
-        await self._increment(considered=1)
-        current = await self._deliveries.get(delivery_id)
-        if current is None:
-            raise WebhookDeliveryNotFoundError("webhook delivery was not found")
-        now = self._now()
-        if not _is_due(current, now):
-            return await self._skipped_result(current)
+        with self._operations.operation():
+            self._ensure_open()
+            if not isinstance(delivery_id, UUID):
+                raise TypeError("webhook delivery id must be UUID")
+            await self._increment(considered=1)
+            current = await self._deliveries.get(delivery_id)
+            if current is None:
+                raise WebhookDeliveryNotFoundError("webhook delivery was not found")
+            now = self._now()
+            if not _is_due(current, now):
+                return await self._skipped_result(current)
 
-        subscription = await self._subscriptions.get(current.subscription_id)
-        if subscription is None:
-            return await self._cancel(current, now, "subscription_missing")
-        if not subscription.deliverable:
-            return await self._cancel(current, now, "subscription_inactive")
+            subscription = await self._subscriptions.get(current.subscription_id)
+            if subscription is None:
+                return await self._cancel(current, now, "subscription_missing")
+            if not subscription.deliverable:
+                return await self._cancel(current, now, "subscription_inactive")
 
-        endpoint_lane = await self._endpoint_lane(subscription.endpoint.url)
-        if self._global_lane.locked() or endpoint_lane.locked():
-            await self._increment(saturation_events=1)
-            await self._observe_saturation(subscription, current)
+            endpoint_lane = await self._endpoint_lane(subscription.endpoint.url)
+            if self._global_lane.locked() or endpoint_lane.locked():
+                await self._increment(saturation_events=1)
+                await self._observe_saturation(subscription, current)
 
-        async with endpoint_lane, self._global_lane:
-            await self._increment(active=1)
-            try:
-                return await self._dispatch_claimed(
-                    delivery_id,
-                    endpoint=subscription.endpoint.url,
-                )
-            finally:
-                await self._increment(active=-1)
+            async with endpoint_lane, self._global_lane:
+                await self._increment(active=1)
+                try:
+                    return await self._dispatch_claimed(
+                        delivery_id,
+                        endpoint=subscription.endpoint.url,
+                    )
+                finally:
+                    await self._increment(active=-1)
 
     async def snapshot(self) -> WebhookDispatcherSnapshot:
-        repository = await self._deliveries.snapshot()
-        async with self._counter_lock:
-            return WebhookDispatcherSnapshot(
-                closed=self._closed,
-                batches=self._batches,
-                considered=self._considered,
-                claimed=self._claimed,
-                succeeded=self._succeeded,
-                retrying=self._retrying,
-                failed=self._failed,
-                dead_letter=self._dead_letter,
-                cancelled=self._cancelled,
-                conflicts=self._conflicts,
-                skipped=self._skipped,
-                endpoint_rejections=self._endpoint_rejections,
-                signing_failures=self._signing_failures,
-                transport_failures=self._transport_failures,
-                saturation_events=self._saturation_events,
-                audit_failures=self._audit_failures,
-                observation_failures=self._observation_failures,
-                active=self._active,
-                endpoint_lanes=len(self._endpoint_lanes),
-                global_limit=self._config.global_concurrency,
-                per_endpoint_limit=self._config.per_endpoint_concurrency,
-                pending_deliveries=repository.pending,
-                retrying_deliveries=repository.retrying,
-                in_flight_deliveries=repository.in_flight,
-            )
+        with self._operations.operation():
+            repository = await self._deliveries.snapshot()
+            async with self._counter_lock:
+                return WebhookDispatcherSnapshot(
+                    closed=self._closed,
+                    batches=self._batches,
+                    considered=self._considered,
+                    claimed=self._claimed,
+                    succeeded=self._succeeded,
+                    retrying=self._retrying,
+                    failed=self._failed,
+                    dead_letter=self._dead_letter,
+                    cancelled=self._cancelled,
+                    conflicts=self._conflicts,
+                    skipped=self._skipped,
+                    endpoint_rejections=self._endpoint_rejections,
+                    signing_failures=self._signing_failures,
+                    transport_failures=self._transport_failures,
+                    saturation_events=self._saturation_events,
+                    audit_failures=self._audit_failures,
+                    observation_failures=self._observation_failures,
+                    active=self._active,
+                    endpoint_lanes=len(self._endpoint_lanes),
+                    global_limit=self._config.global_concurrency,
+                    per_endpoint_limit=self._config.per_endpoint_concurrency,
+                    pending_deliveries=repository.pending,
+                    retrying_deliveries=repository.retrying,
+                    in_flight_deliveries=repository.in_flight,
+                )
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        await self._operations.seal_and_drain()
         async with self._counter_lock:
             self._closed = True
 

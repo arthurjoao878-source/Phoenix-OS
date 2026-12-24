@@ -48,6 +48,7 @@ from phoenix_os.events import EventBus
 from phoenix_os.observability import MetricKind, ObservabilityHub, Severity
 from phoenix_os.policy import SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 class AgentServiceState(StrEnum):
@@ -196,6 +197,7 @@ class AgentService:
         self._observability = observability
         self._state = AgentServiceState.CREATED
         self._active: dict[AgentRunId, _ActiveRun] = {}
+        self._shutdown: asyncio.Task[None] | None = None
         self._started = 0
         self._completed = 0
         self._rejected = 0
@@ -251,63 +253,42 @@ class AgentService:
     async def stop(self, context: RuntimeContext) -> None:
         if not isinstance(context, RuntimeContext):
             raise TypeError("context must be RuntimeContext")
+        current = asyncio.current_task()
         async with self._lock:
-            if self._state is AgentServiceState.STOPPED:
-                return
-            if self._state is AgentServiceState.STOPPING:
-                return
-            self._state = AgentServiceState.STOPPING
-            active = tuple(self._active.values())
+            if any(item.task is current for item in self._active.values()):
+                raise ShutdownUnconfirmedError("active run cannot shut down its own service")
+            if self._shutdown is None:
+                self._state = AgentServiceState.STOPPING
+                self._shutdown = asyncio.create_task(self._stop_owned(tuple(self._active.values())))
+                self._shutdown.add_done_callback(_consume_task)
+            task = self._shutdown
+        await asyncio.shield(task)
 
-        await self._signal_lifecycle("stopping")
-        await self._admission.close()
-        await self._drain_and_cancel(active)
-
-        failure: BaseException | None = None
-        close_timeout = self._configuration.limits.shutdown_grace.total_seconds()
-        close_cancellation_grace = self._configuration.limits.cancellation_grace.total_seconds()
-        approval = self._approval_service
-        if approval is not None:
-            try:
-                await _close_bounded(
-                    approval,
-                    timeout_seconds=close_timeout,
-                    cancellation_grace_seconds=close_cancellation_grace,
-                )
-            except (Exception, asyncio.CancelledError) as exception:
-                failure = exception
-
-        for adapter in reversed(self._tool_adapters):
-            try:
-                await _close_bounded(
-                    adapter,
-                    timeout_seconds=close_timeout,
-                    cancellation_grace_seconds=close_cancellation_grace,
-                )
-            except (Exception, asyncio.CancelledError) as exception:
-                if failure is None:
-                    failure = exception
+    async def _stop_owned(self, active: tuple[_ActiveRun, ...]) -> None:
         try:
-            await _close_bounded(
+            await self._signal_lifecycle("stopping")
+            await self._admission.close()
+            await self._drain_and_cancel(active)
+            close_timeout = self._configuration.limits.shutdown_grace.total_seconds()
+            grace = self._configuration.limits.cancellation_grace.total_seconds()
+            resources = (
+                self._approval_service,
+                *reversed(self._tool_adapters),
                 self._model_adapter,
-                timeout_seconds=close_timeout,
-                cancellation_grace_seconds=close_cancellation_grace,
             )
-        except (Exception, asyncio.CancelledError) as exception:
-            if failure is None:
-                failure = exception
-        try:
+            for resource in resources:
+                if resource is not None:
+                    await _close_bounded(
+                        resource,
+                        timeout_seconds=close_timeout,
+                        cancellation_grace_seconds=grace,
+                    )
             self._registry.close()
-        except Exception as exception:
-            if failure is None:
-                failure = exception
-
+        except (Exception, asyncio.CancelledError) as exception:
+            raise ShutdownUnconfirmedError("agent shutdown not confirmed") from exception
         async with self._lock:
-            self._active.clear()
             self._state = AgentServiceState.STOPPED
         await self._signal_lifecycle("stopped")
-        if failure is not None:
-            raise failure
 
     async def snapshot(self) -> AgentServiceSnapshot:
         admission = await self._admission.snapshot()
@@ -549,6 +530,8 @@ class AgentService:
         )
         for task in stubborn:
             task.add_done_callback(_consume_task)
+        if stubborn:
+            raise ShutdownUnconfirmedError("active agent runs did not drain")
 
     async def _signal_lifecycle(self, phase: str) -> None:
         snapshot = await self.snapshot()
@@ -844,7 +827,6 @@ async def _close_bounded(
         if operation in done:
             operation.result()
             return
-        operation.cancel()
         done, _pending = await asyncio.wait(
             {operation},
             timeout=cancellation_grace_seconds,
@@ -859,7 +841,6 @@ async def _close_bounded(
         raise TimeoutError("agent shutdown close timed out")
     except asyncio.CancelledError:
         if not operation.done():
-            operation.cancel()
             operation.add_done_callback(_consume_task)
         raise
 

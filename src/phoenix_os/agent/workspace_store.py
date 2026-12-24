@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from phoenix_os._core_operation_drain import CoreAdmissionSealedError, CoreOperationDrain
 from phoenix_os.agent.contracts import AgentId, AgentRunId
 from phoenix_os.agent.errors import (
     AgentCodecError,
@@ -22,6 +24,7 @@ from phoenix_os.agent.workspace_administration import (
     WorkspaceAdministrationScan,
 )
 from phoenix_os.agent.workspace_backing import (
+    ExclusiveWorkspaceBackingAdapter,
     InMemoryWorkspaceBackingAdapter,
     WorkspaceBackingAdapter,
     WorkspaceBackingKey,
@@ -54,6 +57,15 @@ from phoenix_os.agent.workspace_contracts import (
     WorkspaceScopeKind,
     artifact_content_digest,
 )
+from phoenix_os.agent.workspace_intent_journal import (
+    LocalWorkspaceWriteJournal,
+    WorkspaceWriteIntent,
+)
+from phoenix_os.agent.workspace_journal_binding import (
+    advance_journal_binding,
+    require_journal_binding,
+)
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 from phoenix_os.state.contracts import (
     ABSENT_VERSION,
     StateKey,
@@ -663,6 +675,7 @@ class StateStoreWorkspaceStore:
         clock: Clock = _utc_now,
         owns_state_store: bool = False,
         owns_backing: bool = False,
+        write_journal: LocalWorkspaceWriteJournal | None = None,
     ) -> None:
         if limits is not None and not isinstance(limits, WorkspaceLimits):
             raise TypeError("limits must be WorkspaceLimits or None")
@@ -672,6 +685,11 @@ class StateStoreWorkspaceStore:
             raise TypeError("owns_state_store must be bool")
         if not isinstance(owns_backing, bool):
             raise TypeError("owns_backing must be bool")
+        if write_journal is not None and not isinstance(write_journal, LocalWorkspaceWriteJournal):
+            raise TypeError("write_journal must be LocalWorkspaceWriteJournal or None")
+        self._write_journal = write_journal
+        self._active_write_intent: WorkspaceWriteIntent | None = None
+        self._journal_faulted = False
         self._state_store = state_store
         self._backing = backing
         self._limits = WorkspaceLimits() if limits is None else limits
@@ -679,52 +697,378 @@ class StateStoreWorkspaceStore:
         self._owns_state_store = owns_state_store
         self._owns_backing = owns_backing
         self._closed = False
+        self._unconfirmed_transactions: list[_WorkspaceRollbackTransaction] = []
+        self._close_lock = asyncio.Lock()
+        self._operations = CoreOperationDrain()
 
     @property
     def closed(self) -> bool:
         return self._closed
 
     @property
+    def quarantined(self) -> bool:
+        if self._unconfirmed_transactions or self._journal_faulted:
+            return True
+        if self._write_journal is None:
+            return False
+        try:
+            pending = self._write_journal.pending()
+        except Exception:
+            self._journal_faulted = True
+            return True
+        return pending != self._active_write_intent
+
+    @property
     def limits(self) -> WorkspaceLimits:
         return self._limits
 
     async def write(self, request: ArtifactWriteRequest) -> ArtifactRecord:
-        if not isinstance(request, ArtifactWriteRequest):
-            raise TypeError("request must be ArtifactWriteRequest")
-        self._ensure_open()
-        now = _now(self._clock)
-        if request.created_at > now:
-            raise AgentStateConflictError()
+        with self._operation():
+            if not isinstance(request, ArtifactWriteRequest):
+                raise TypeError("request must be ArtifactWriteRequest")
+            self._ensure_open()
+            if not isinstance(self._backing, ExclusiveWorkspaceBackingAdapter):
+                raise AgentServiceUnavailableError()
+            now = _now(self._clock)
+            if request.created_at > now:
+                raise AgentStateConflictError()
 
-        record_key = _record_key(request.scope, request.artifact_id)
-        ledger_key = _ledger_key(request.scope)
-        candidate: ArtifactRecord | None = None
-        candidate_backing: WorkspaceBackingKey | None = None
-        previous_backing: WorkspaceBackingKey | None = None
-        transaction = self._state_store.transaction()
-        try:
-            await transaction.__aenter__()
-            stored = await transaction.get(record_key)
-            stored_ledger = await transaction.get(ledger_key)
-            ledger = (
-                frozenset()
-                if stored_ledger is None
-                else _decode_ledger(
-                    stored_ledger.value,
-                    expected_scope=request.scope,
+            record_key = _record_key(request.scope, request.artifact_id)
+            ledger_key = _ledger_key(request.scope)
+            candidate: ArtifactRecord | None = None
+            candidate_backing: WorkspaceBackingKey | None = None
+            previous_backing: WorkspaceBackingKey | None = None
+            intent: WorkspaceWriteIntent | None = None
+            transaction = self._state_store.transaction()
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                stored = await transaction.get(record_key)
+                stored_ledger = await transaction.get(ledger_key)
+                ledger = (
+                    frozenset()
+                    if stored_ledger is None
+                    else _decode_ledger(
+                        stored_ledger.value,
+                        expected_scope=request.scope,
+                        limits=self._limits,
+                    )
+                )
+
+                if stored is None:
+                    if request.expected_version is not None or request.artifact_id in ledger:
+                        raise AgentStateConflictError()
+                    if len(ledger) >= self._limits.max_artifact_id_history_per_scope:
+                        raise AgentLimitExceededError()
+                    current = None
+                    state_expected = ABSENT_VERSION
+                    next_ledger = frozenset((*ledger, request.artifact_id))
+                else:
+                    current, previous_backing = _decode_record(
+                        stored.value,
+                        limits=self._limits,
+                        now=now,
+                        expected_scope=request.scope,
+                        expected_artifact_id=request.artifact_id,
+                    )
+                    _require_state_identity(current, state_key=stored.key)
+                    if request.artifact_id not in ledger:
+                        raise AgentCodecError("workspace identity ledger is invalid")
+                    if request.expected_version is None:
+                        raise AgentStateConflictError()
+                    state_expected = stored.version
+                    next_ledger = ledger
+
+                candidate = _active_record_from_request(
+                    request,
+                    now=now,
+                    current=current,
                     limits=self._limits,
                 )
-            )
+                await self._require_capacity(
+                    transaction,
+                    request.scope,
+                    candidate,
+                    ledger=next_ledger,
+                    now=now,
+                    replacing=request.artifact_id if current is not None else None,
+                )
 
-            if stored is None:
-                if request.expected_version is not None or request.artifact_id in ledger:
+                candidate_key = workspace_backing_key(
+                    request.scope,
+                    request.artifact_id,
+                    candidate.version,
+                )
+                self._ensure_open()
+
+                if self._write_journal is not None:
+                    if self._active_write_intent is not None:
+                        raise AgentServiceUnavailableError()
+                    # A foreign, stale or unbound metadata store never publishes.
+                    binding = await require_journal_binding(transaction, self._write_journal)
+                    intent = WorkspaceWriteIntent(
+                        uuid4(), candidate_key, previous_backing, candidate.content_digest
+                    )
+                    try:
+                        self._write_journal.begin(intent)
+                    except Exception:
+                        self._journal_faulted = True
+                        raise
+                    self._active_write_intent = intent
+
+                def acknowledge_creation() -> None:
+                    nonlocal candidate_backing
+                    if candidate_backing is not None:
+                        raise AgentCodecError("workspace backing ownership is invalid")
+                    candidate_backing = candidate_key
+
+                try:
+                    await self._create_and_verify_backing(
+                        candidate_key,
+                        request.content,
+                        record=candidate,
+                        on_created=acknowledge_creation,
+                    )
+                except AgentStateConflictError:
+                    # Conflicting publication cannot establish cleanup ownership.
+                    candidate_backing = None
+                    raise
+                if candidate_backing != candidate_key:
+                    raise AgentCodecError("workspace backing ownership is unconfirmed")
+                self._ensure_open()
+                await transaction.put(
+                    record_key,
+                    _encode_record(candidate, candidate_backing),
+                    expected_version=state_expected,
+                    ttl=self._active_physical_ttl(),
+                )
+                if stored is None:
+                    await transaction.put(
+                        ledger_key,
+                        _encode_ledger(request.scope, next_ledger),
+                        expected_version=(
+                            ABSENT_VERSION if stored_ledger is None else stored_ledger.version
+                        ),
+                    )
+                if intent is not None:
+                    await advance_journal_binding(transaction, binding, intent)
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                if transaction.state is TransactionState.COMMITTED and candidate is not None:
+                    # The authoritative outcome already exists. Finish as success so
+                    # callers never observe cancellation for a committed mutation.
+                    if previous_backing is not None:
+                        await self._delete_obsolete_backing_after_commit(previous_backing)
+                    return candidate
+                await self._rollback_after_cancellation(transaction)
+                if (
+                    candidate_backing is not None
+                    and transaction.state is TransactionState.ROLLED_BACK
+                ):
+                    await self._delete_candidate_after_cancellation(candidate_backing)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                if transaction.state is not TransactionState.COMMITTED:
+                    if (
+                        candidate_backing is not None
+                        and transaction.state is TransactionState.ROLLED_BACK
+                    ):
+                        await self._best_effort_backing_delete(candidate_backing)
+                    raise _safe_failure(exception) from None
+                assert candidate is not None
+                if previous_backing is not None:
+                    await self._delete_obsolete_backing_after_commit(previous_backing)
+                return candidate
+            finally:
+                if intent is not None and self._active_write_intent == intent:
+                    # Only a confirmed commit can automatically settle this
+                    # experimental journal. Rollbacks retain review evidence.
+                    try:
+                        if (
+                            transaction.state is TransactionState.COMMITTED
+                            and not self._journal_faulted
+                        ):
+                            assert self._write_journal is not None
+                            self._write_journal.settle_confirmed(intent)
+                    except Exception:
+                        # A confirmed authoritative receipt remains successful.
+                        self._journal_faulted = True
+                    finally:
+                        self._active_write_intent = None
+
+            assert candidate is not None
+            if previous_backing is not None:
+                await self._delete_obsolete_backing_after_commit(previous_backing)
+            return candidate
+
+    async def read(self, request: ArtifactReadRequest) -> ArtifactReadResult | None:
+        with self._operation():
+            if not isinstance(request, ArtifactReadRequest):
+                raise TypeError("request must be ArtifactReadRequest")
+            self._ensure_open()
+            now = _now(self._clock)
+            transaction = self._state_store.transaction()
+            result: ArtifactReadResult | None = None
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                stored = await transaction.get(_record_key(request.scope, request.artifact_id))
+                if stored is None:
+                    if request.expected_version is not None:
+                        raise AgentStateConflictError()
+                else:
+                    record, backing_key = _decode_record(
+                        stored.value,
+                        limits=self._limits,
+                        now=now,
+                        expected_scope=request.scope,
+                        expected_artifact_id=request.artifact_id,
+                    )
+                    _require_state_identity(record, state_key=stored.key)
+                    if record.status is ArtifactStatus.ACTIVE and record.expires_at > now:
+                        if (
+                            request.expected_version is not None
+                            and record.version != request.expected_version
+                        ):
+                            raise AgentStateConflictError()
+                        await self._require_tracked_identity(
+                            transaction,
+                            request.scope,
+                            request.artifact_id,
+                        )
+                        assert backing_key is not None
+                        content = await self._read_verified_backing(backing_key, record=record)
+                        result = ArtifactReadResult(record=record, content=content)
+                    elif request.expected_version is not None:
+                        raise AgentStateConflictError()
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                if transaction.state is TransactionState.COMMITTED:
+                    return result
+                await self._rollback_after_cancellation(transaction)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                if transaction.state is TransactionState.COMMITTED:
+                    return result
+                raise _safe_failure(exception) from None
+            return result
+
+    async def list(self, request: ArtifactListRequest) -> ArtifactListResult:
+        with self._operation():
+            if not isinstance(request, ArtifactListRequest):
+                raise TypeError("request must be ArtifactListRequest")
+            self._ensure_open()
+            if request.max_results > self._limits.max_list_results:
+                raise ValueError("max_results is outside configured workspace bounds")
+            if request.prefix is not None and (
+                len(request.prefix.value.encode("utf-8")) > self._limits.max_logical_path_bytes
+                or len(request.prefix.segments) > self._limits.max_logical_path_segments
+            ):
+                raise AgentLimitExceededError()
+
+            now = _now(self._clock)
+            transaction = self._state_store.transaction()
+            result: ArtifactListResult | None = None
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                stored_records = await transaction.list(
+                    namespace=_WORKSPACE_STATE_NAMESPACE,
+                    prefix=_record_prefix(request.scope),
+                )
+                stored_ledger = await transaction.get(_ledger_key(request.scope))
+                ledger = (
+                    frozenset()
+                    if stored_ledger is None
+                    else _decode_ledger(
+                        stored_ledger.value,
+                        expected_scope=request.scope,
+                        limits=self._limits,
+                    )
+                )
+
+                active: list[ArtifactRecord] = []
+                for stored in stored_records:
+                    record, _ = _decode_record(
+                        stored.value,
+                        limits=self._limits,
+                        now=now,
+                        expected_scope=request.scope,
+                    )
+                    _require_state_identity(record, state_key=stored.key)
+                    if record.artifact_id not in ledger:
+                        raise AgentCodecError("workspace identity ledger is invalid")
+                    if record.status is not ArtifactStatus.ACTIVE or record.expires_at <= now:
+                        continue
+                    assert record.logical_path is not None
+                    if request.prefix is not None and not _path_has_prefix(
+                        record.logical_path,
+                        request.prefix,
+                    ):
+                        continue
+                    active.append(record)
+
+                active.sort(
+                    key=lambda record: (_logical_path_value(record), record.artifact_id.value.int)
+                )
+                truncated = len(active) > request.max_results
+                selected = active[: request.max_results]
+                # Listing is intentionally content-free. Persisted metadata, limits,
+                # scope, path, ledger, and backing-key identity are validated here;
+                # payload existence, byte length, and digest are verified by read and
+                # recovery paths so no backing I/O extends this serialized transaction.
+                result = ArtifactListResult(
+                    scope=request.scope,
+                    artifacts=tuple(selected),
+                    truncated=truncated,
+                    created_at=now,
+                )
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                if transaction.state is TransactionState.COMMITTED and result is not None:
+                    return result
+                await self._rollback_after_cancellation(transaction)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                if transaction.state is TransactionState.COMMITTED and result is not None:
+                    return result
+                raise _safe_failure(exception) from None
+            assert result is not None
+            return result
+
+    async def delete(self, request: ArtifactDeleteRequest) -> None:
+        with self._operation():
+            if not isinstance(request, ArtifactDeleteRequest):
+                raise TypeError("request must be ArtifactDeleteRequest")
+            self._ensure_open()
+            now = _now(self._clock)
+            if request.created_at > now:
+                raise AgentStateConflictError()
+
+            transaction = self._state_store.transaction()
+            previous_backing: WorkspaceBackingKey | None = None
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                key = _record_key(request.scope, request.artifact_id)
+                stored = await transaction.get(key)
+                if stored is None:
                     raise AgentStateConflictError()
-                if len(ledger) >= self._limits.max_artifact_id_history_per_scope:
-                    raise AgentLimitExceededError()
-                current = None
-                state_expected = ABSENT_VERSION
-                next_ledger = frozenset((*ledger, request.artifact_id))
-            else:
                 current, previous_backing = _decode_record(
                     stored.value,
                     limits=self._limits,
@@ -733,271 +1077,40 @@ class StateStoreWorkspaceStore:
                     expected_artifact_id=request.artifact_id,
                 )
                 _require_state_identity(current, state_key=stored.key)
-                if request.artifact_id not in ledger:
-                    raise AgentCodecError("workspace identity ledger is invalid")
-                if request.expected_version is None:
-                    raise AgentStateConflictError()
-                state_expected = stored.version
-                next_ledger = ledger
-
-            candidate = _active_record_from_request(
-                request,
-                now=now,
-                current=current,
-                limits=self._limits,
-            )
-            await self._require_capacity(
-                transaction,
-                request.scope,
-                candidate,
-                ledger=next_ledger,
-                now=now,
-                replacing=request.artifact_id if current is not None else None,
-            )
-
-            candidate_backing = workspace_backing_key(
-                request.scope,
-                request.artifact_id,
-                candidate.version,
-            )
-            await self._write_and_verify_backing(
-                candidate_backing,
-                request.content,
-                record=candidate,
-            )
-            await transaction.put(
-                record_key,
-                _encode_record(candidate, candidate_backing),
-                expected_version=state_expected,
-                ttl=self._active_physical_ttl(),
-            )
-            if stored is None:
-                await transaction.put(
-                    ledger_key,
-                    _encode_ledger(request.scope, next_ledger),
-                    expected_version=(
-                        ABSENT_VERSION if stored_ledger is None else stored_ledger.version
-                    ),
+                await self._require_tracked_identity(
+                    transaction,
+                    request.scope,
+                    request.artifact_id,
                 )
-            await transaction.commit()
-        except asyncio.CancelledError:
-            if transaction.state is TransactionState.COMMITTED and candidate is not None:
-                # The authoritative outcome already exists. Finish as success so
-                # callers never observe cancellation for a committed mutation.
-                if previous_backing is not None:
-                    await self._delete_obsolete_backing_after_commit(previous_backing)
-                return candidate
-            await self._rollback_after_cancellation(transaction)
-            if candidate_backing is not None:
-                await self._delete_candidate_after_cancellation(candidate_backing)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            if transaction.state is not TransactionState.COMMITTED:
-                if candidate_backing is not None:
-                    await self._best_effort_backing_delete(candidate_backing)
-                raise _safe_failure(exception) from None
-            assert candidate is not None
+                if (
+                    current.status is not ArtifactStatus.ACTIVE
+                    or current.expires_at <= now
+                    or current.version != request.expected_version
+                ):
+                    raise AgentStateConflictError()
+                tombstone = _tombstone(current, now=now, limits=self._limits)
+                await transaction.put(
+                    key,
+                    _encode_record(tombstone, None),
+                    expected_version=stored.version,
+                    ttl=self._limits.retention.tombstone_retention,
+                )
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace deletion commit is unconfirmed")
+            except asyncio.CancelledError:
+                if transaction.state is not TransactionState.COMMITTED:
+                    await self._rollback_after_cancellation(transaction)
+                    raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise _safe_failure(exception) from None
+
             if previous_backing is not None:
                 await self._delete_obsolete_backing_after_commit(previous_backing)
-            return candidate
-
-        assert candidate is not None
-        if previous_backing is not None:
-            await self._delete_obsolete_backing_after_commit(previous_backing)
-        return candidate
-
-    async def read(self, request: ArtifactReadRequest) -> ArtifactReadResult | None:
-        if not isinstance(request, ArtifactReadRequest):
-            raise TypeError("request must be ArtifactReadRequest")
-        self._ensure_open()
-        now = _now(self._clock)
-        transaction = self._state_store.transaction()
-        result: ArtifactReadResult | None = None
-        try:
-            await transaction.__aenter__()
-            stored = await transaction.get(_record_key(request.scope, request.artifact_id))
-            if stored is None:
-                if request.expected_version is not None:
-                    raise AgentStateConflictError()
-            else:
-                record, backing_key = _decode_record(
-                    stored.value,
-                    limits=self._limits,
-                    now=now,
-                    expected_scope=request.scope,
-                    expected_artifact_id=request.artifact_id,
-                )
-                _require_state_identity(record, state_key=stored.key)
-                if record.status is ArtifactStatus.ACTIVE and record.expires_at > now:
-                    if (
-                        request.expected_version is not None
-                        and record.version != request.expected_version
-                    ):
-                        raise AgentStateConflictError()
-                    await self._require_tracked_identity(
-                        transaction,
-                        request.scope,
-                        request.artifact_id,
-                    )
-                    assert backing_key is not None
-                    content = await self._read_verified_backing(backing_key, record=record)
-                    result = ArtifactReadResult(record=record, content=content)
-                elif request.expected_version is not None:
-                    raise AgentStateConflictError()
-            await transaction.commit()
-        except asyncio.CancelledError:
-            if transaction.state is TransactionState.COMMITTED:
-                return result
-            await self._rollback_after_cancellation(transaction)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            if transaction.state is TransactionState.COMMITTED:
-                return result
-            raise _safe_failure(exception) from None
-        return result
-
-    async def list(self, request: ArtifactListRequest) -> ArtifactListResult:
-        if not isinstance(request, ArtifactListRequest):
-            raise TypeError("request must be ArtifactListRequest")
-        self._ensure_open()
-        if request.max_results > self._limits.max_list_results:
-            raise ValueError("max_results is outside configured workspace bounds")
-        if request.prefix is not None and (
-            len(request.prefix.value.encode("utf-8")) > self._limits.max_logical_path_bytes
-            or len(request.prefix.segments) > self._limits.max_logical_path_segments
-        ):
-            raise AgentLimitExceededError()
-
-        now = _now(self._clock)
-        transaction = self._state_store.transaction()
-        result: ArtifactListResult | None = None
-        try:
-            await transaction.__aenter__()
-            stored_records = await transaction.list(
-                namespace=_WORKSPACE_STATE_NAMESPACE,
-                prefix=_record_prefix(request.scope),
-            )
-            stored_ledger = await transaction.get(_ledger_key(request.scope))
-            ledger = (
-                frozenset()
-                if stored_ledger is None
-                else _decode_ledger(
-                    stored_ledger.value,
-                    expected_scope=request.scope,
-                    limits=self._limits,
-                )
-            )
-
-            active: list[ArtifactRecord] = []
-            for stored in stored_records:
-                record, _ = _decode_record(
-                    stored.value,
-                    limits=self._limits,
-                    now=now,
-                    expected_scope=request.scope,
-                )
-                _require_state_identity(record, state_key=stored.key)
-                if record.artifact_id not in ledger:
-                    raise AgentCodecError("workspace identity ledger is invalid")
-                if record.status is not ArtifactStatus.ACTIVE or record.expires_at <= now:
-                    continue
-                assert record.logical_path is not None
-                if request.prefix is not None and not _path_has_prefix(
-                    record.logical_path,
-                    request.prefix,
-                ):
-                    continue
-                active.append(record)
-
-            active.sort(
-                key=lambda record: (_logical_path_value(record), record.artifact_id.value.int)
-            )
-            truncated = len(active) > request.max_results
-            selected = active[: request.max_results]
-            # Listing is intentionally content-free. Persisted metadata, limits,
-            # scope, path, ledger, and backing-key identity are validated here;
-            # payload existence, byte length, and digest are verified by read and
-            # recovery paths so no backing I/O extends this serialized transaction.
-            result = ArtifactListResult(
-                scope=request.scope,
-                artifacts=tuple(selected),
-                truncated=truncated,
-                created_at=now,
-            )
-            await transaction.commit()
-        except asyncio.CancelledError:
-            if transaction.state is TransactionState.COMMITTED and result is not None:
-                return result
-            await self._rollback_after_cancellation(transaction)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            if transaction.state is TransactionState.COMMITTED and result is not None:
-                return result
-            raise _safe_failure(exception) from None
-        assert result is not None
-        return result
-
-    async def delete(self, request: ArtifactDeleteRequest) -> None:
-        if not isinstance(request, ArtifactDeleteRequest):
-            raise TypeError("request must be ArtifactDeleteRequest")
-        self._ensure_open()
-        now = _now(self._clock)
-        if request.created_at > now:
-            raise AgentStateConflictError()
-
-        transaction = self._state_store.transaction()
-        previous_backing: WorkspaceBackingKey | None = None
-        try:
-            await transaction.__aenter__()
-            key = _record_key(request.scope, request.artifact_id)
-            stored = await transaction.get(key)
-            if stored is None:
-                raise AgentStateConflictError()
-            current, previous_backing = _decode_record(
-                stored.value,
-                limits=self._limits,
-                now=now,
-                expected_scope=request.scope,
-                expected_artifact_id=request.artifact_id,
-            )
-            _require_state_identity(current, state_key=stored.key)
-            await self._require_tracked_identity(
-                transaction,
-                request.scope,
-                request.artifact_id,
-            )
-            if (
-                current.status is not ArtifactStatus.ACTIVE
-                or current.expires_at <= now
-                or current.version != request.expected_version
-            ):
-                raise AgentStateConflictError()
-            tombstone = _tombstone(current, now=now, limits=self._limits)
-            await transaction.put(
-                key,
-                _encode_record(tombstone, None),
-                expected_version=stored.version,
-                ttl=self._limits.retention.tombstone_retention,
-            )
-            await transaction.commit()
-        except asyncio.CancelledError:
-            if transaction.state is not TransactionState.COMMITTED:
-                await self._rollback_after_cancellation(transaction)
-                raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            if transaction.state is not TransactionState.COMMITTED:
-                raise _safe_failure(exception) from None
-
-        if previous_backing is not None:
-            await self._delete_obsolete_backing_after_commit(previous_backing)
 
     async def recover(
         self,
@@ -1008,140 +1121,145 @@ class StateStoreWorkspaceStore:
     ) -> WorkspaceRecoverySnapshot:
         """Validate one namespace against authoritative metadata and live backing."""
 
-        if not isinstance(namespace, WorkspaceNamespace):
-            raise TypeError("namespace must be WorkspaceNamespace")
-        if (
-            isinstance(max_scopes, bool)
-            or not isinstance(max_scopes, int)
-            or not 1 <= max_scopes <= MAX_WORKSPACE_RECOVERY_SCOPES
-        ):
-            raise ValueError("max_scopes is outside supported recovery bounds")
-        if (
-            isinstance(max_records, bool)
-            or not isinstance(max_records, int)
-            or not 1 <= max_records <= MAX_WORKSPACE_RECOVERY_RECORDS
-        ):
-            raise ValueError("max_records is outside supported recovery bounds")
-        self._ensure_open()
-        state_store = self._state_store
-        if not isinstance(state_store, _BoundedWorkspaceStateStore):
-            raise AgentServiceUnavailableError()
-        transaction = state_store.bounded_read_transaction()
-        if not isinstance(transaction, _BoundedWorkspaceStateReadTransaction):
-            raise AgentServiceUnavailableError()
-        result: WorkspaceRecoverySnapshot | None = None
-        try:
-            await transaction.__aenter__()
-            now = _now(self._clock)
-            stored_items = await transaction.list_bounded(
-                namespace=_WORKSPACE_STATE_NAMESPACE,
-                limit=_MAX_WORKSPACE_RECOVERY_STATE_DOCUMENTS + 1,
-            )
-            if len(stored_items) > _MAX_WORKSPACE_RECOVERY_STATE_DOCUMENTS:
-                raise AgentLimitExceededError()
-            ledgers: dict[WorkspaceScope, frozenset[ArtifactId]] = {}
-            records: list[tuple[ArtifactRecord, WorkspaceBackingKey | None]] = []
-            identity_entries = 0
+        with self._operation():
+            if not isinstance(namespace, WorkspaceNamespace):
+                raise TypeError("namespace must be WorkspaceNamespace")
+            if (
+                isinstance(max_scopes, bool)
+                or not isinstance(max_scopes, int)
+                or not 1 <= max_scopes <= MAX_WORKSPACE_RECOVERY_SCOPES
+            ):
+                raise ValueError("max_scopes is outside supported recovery bounds")
+            if (
+                isinstance(max_records, bool)
+                or not isinstance(max_records, int)
+                or not 1 <= max_records <= MAX_WORKSPACE_RECOVERY_RECORDS
+            ):
+                raise ValueError("max_records is outside supported recovery bounds")
+            self._ensure_open()
+            state_store = self._state_store
+            if not isinstance(state_store, _BoundedWorkspaceStateStore):
+                raise AgentServiceUnavailableError()
+            transaction = state_store.bounded_read_transaction()
+            if not isinstance(transaction, _BoundedWorkspaceStateReadTransaction):
+                raise AgentServiceUnavailableError()
+            result: WorkspaceRecoverySnapshot | None = None
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                now = _now(self._clock)
+                stored_items = await transaction.list_bounded(
+                    namespace=_WORKSPACE_STATE_NAMESPACE,
+                    limit=_MAX_WORKSPACE_RECOVERY_STATE_DOCUMENTS + 1,
+                )
+                if len(stored_items) > _MAX_WORKSPACE_RECOVERY_STATE_DOCUMENTS:
+                    raise AgentLimitExceededError()
+                ledgers: dict[WorkspaceScope, frozenset[ArtifactId]] = {}
+                records: list[tuple[ArtifactRecord, WorkspaceBackingKey | None]] = []
+                identity_entries = 0
 
-            for stored in stored_items:
-                if stored.key.name.startswith("ledger."):
-                    scope, artifact_ids = _decode_ledger_document(
-                        stored.value,
-                        limits=self._limits,
-                    )
-                    if stored.key.canonical != _ledger_key(scope).canonical:
+                for stored in stored_items:
+                    if stored.key.name.startswith("ledger."):
+                        scope, artifact_ids = _decode_ledger_document(
+                            stored.value,
+                            limits=self._limits,
+                        )
+                        if stored.key.canonical != _ledger_key(scope).canonical:
+                            raise AgentCodecError("workspace identity ledger is invalid")
+                        if scope in ledgers:
+                            raise AgentCodecError("workspace identity ledger is invalid")
+                        ledgers[scope] = artifact_ids
+                        identity_entries += len(artifact_ids)
+                        if identity_entries > _MAX_WORKSPACE_RECOVERY_IDENTITY_ENTRIES:
+                            raise AgentLimitExceededError()
+                        continue
+                    if stored.key.name.startswith("record."):
+                        record, backing_key = _decode_record(
+                            stored.value,
+                            limits=self._limits,
+                            now=now,
+                        )
+                        _require_state_identity(record, state_key=stored.key)
+                        records.append((record, backing_key))
+                        continue
+                    raise AgentCodecError("workspace authoritative metadata is invalid")
+
+                for record, _backing_key in records:
+                    ledger = ledgers.get(record.scope)
+                    if ledger is None or record.artifact_id not in ledger:
                         raise AgentCodecError("workspace identity ledger is invalid")
-                    if scope in ledgers:
-                        raise AgentCodecError("workspace identity ledger is invalid")
-                    ledgers[scope] = artifact_ids
-                    identity_entries += len(artifact_ids)
-                    if identity_entries > _MAX_WORKSPACE_RECOVERY_IDENTITY_ENTRIES:
-                        raise AgentLimitExceededError()
-                    continue
-                if stored.key.name.startswith("record."):
-                    record, backing_key = _decode_record(
-                        stored.value,
-                        limits=self._limits,
-                        now=now,
-                    )
-                    _require_state_identity(record, state_key=stored.key)
-                    records.append((record, backing_key))
-                    continue
-                raise AgentCodecError("workspace authoritative metadata is invalid")
 
-            for record, _backing_key in records:
-                ledger = ledgers.get(record.scope)
-                if ledger is None or record.artifact_id not in ledger:
-                    raise AgentCodecError("workspace identity ledger is invalid")
+                namespace_scopes = tuple(scope for scope in ledgers if scope.namespace == namespace)
+                if len(namespace_scopes) > max_scopes:
+                    raise AgentLimitExceededError()
 
-            namespace_scopes = tuple(scope for scope in ledgers if scope.namespace == namespace)
-            if len(namespace_scopes) > max_scopes:
-                raise AgentLimitExceededError()
+                namespace_records = tuple(
+                    item for item in records if item[0].scope.namespace == namespace
+                )
+                if len(namespace_records) > max_records:
+                    raise AgentLimitExceededError()
 
-            namespace_records = tuple(
-                item for item in records if item[0].scope.namespace == namespace
-            )
-            if len(namespace_records) > max_records:
-                raise AgentLimitExceededError()
+                active_by_scope: dict[WorkspaceScope, int] = {}
+                bytes_by_scope: dict[WorkspaceScope, int] = {}
+                paths_by_scope: dict[WorkspaceScope, set[ArtifactLogicalPath]] = {}
+                active_artifacts = 0
+                active_bytes = 0
+                expired_artifacts = 0
+                tombstones = 0
 
-            active_by_scope: dict[WorkspaceScope, int] = {}
-            bytes_by_scope: dict[WorkspaceScope, int] = {}
-            paths_by_scope: dict[WorkspaceScope, set[ArtifactLogicalPath]] = {}
-            active_artifacts = 0
-            active_bytes = 0
-            expired_artifacts = 0
-            tombstones = 0
+                for record, backing_key in namespace_records:
+                    if record.status is ArtifactStatus.TOMBSTONED:
+                        tombstones += 1
+                        continue
+                    if record.expires_at <= now:
+                        expired_artifacts += 1
+                        continue
 
-            for record, backing_key in namespace_records:
-                if record.status is ArtifactStatus.TOMBSTONED:
-                    tombstones += 1
-                    continue
-                if record.expires_at <= now:
-                    expired_artifacts += 1
-                    continue
+                    if record.logical_path is None or backing_key is None:
+                        raise AgentCodecError("workspace authoritative metadata is invalid")
+                    paths = paths_by_scope.setdefault(record.scope, set())
+                    if record.logical_path in paths:
+                        raise AgentCodecError("workspace authoritative metadata is invalid")
+                    paths.add(record.logical_path)
 
-                if record.logical_path is None or backing_key is None:
-                    raise AgentCodecError("workspace authoritative metadata is invalid")
-                paths = paths_by_scope.setdefault(record.scope, set())
-                if record.logical_path in paths:
-                    raise AgentCodecError("workspace authoritative metadata is invalid")
-                paths.add(record.logical_path)
+                    scope_count = active_by_scope.get(record.scope, 0) + 1
+                    scope_bytes = bytes_by_scope.get(record.scope, 0) + record.byte_length
+                    if (
+                        scope_count > self._limits.max_artifacts_per_scope
+                        or scope_bytes > self._limits.max_total_bytes_per_scope
+                    ):
+                        raise AgentCodecError("workspace authoritative metadata is invalid")
+                    active_by_scope[record.scope] = scope_count
+                    bytes_by_scope[record.scope] = scope_bytes
 
-                scope_count = active_by_scope.get(record.scope, 0) + 1
-                scope_bytes = bytes_by_scope.get(record.scope, 0) + record.byte_length
-                if (
-                    scope_count > self._limits.max_artifacts_per_scope
-                    or scope_bytes > self._limits.max_total_bytes_per_scope
-                ):
-                    raise AgentCodecError("workspace authoritative metadata is invalid")
-                active_by_scope[record.scope] = scope_count
-                bytes_by_scope[record.scope] = scope_bytes
+                    await self._read_verified_backing(backing_key, record=record)
+                    active_artifacts += 1
+                    active_bytes += record.byte_length
 
-                await self._read_verified_backing(backing_key, record=record)
-                active_artifacts += 1
-                active_bytes += record.byte_length
+                result = WorkspaceRecoverySnapshot(
+                    namespace=namespace,
+                    scopes=len(namespace_scopes),
+                    records=len(namespace_records),
+                    active_artifacts=active_artifacts,
+                    active_bytes=active_bytes,
+                    expired_artifacts=expired_artifacts,
+                    tombstones=tombstones,
+                    created_at=now,
+                )
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                await self._rollback_after_cancellation(transaction)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                raise _safe_failure(exception) from None
 
-            result = WorkspaceRecoverySnapshot(
-                namespace=namespace,
-                scopes=len(namespace_scopes),
-                records=len(namespace_records),
-                active_artifacts=active_artifacts,
-                active_bytes=active_bytes,
-                expired_artifacts=expired_artifacts,
-                tombstones=tombstones,
-                created_at=now,
-            )
-            await transaction.commit()
-        except asyncio.CancelledError:
-            await self._rollback_after_cancellation(transaction)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            raise _safe_failure(exception) from None
-
-        assert result is not None
-        return result
+            assert result is not None
+            return result
 
     async def cleanup_expired_batch(
         self,
@@ -1157,151 +1275,163 @@ class StateStoreWorkspaceStore:
         workspace contract.
         """
 
-        if not isinstance(namespace, WorkspaceNamespace):
-            raise TypeError("namespace must be WorkspaceNamespace")
-        if after is not None:
-            if not isinstance(after, str):
-                raise TypeError("after must be a string or None")
+        with self._operation():
+            if not isinstance(namespace, WorkspaceNamespace):
+                raise TypeError("namespace must be WorkspaceNamespace")
+            if after is not None:
+                if not isinstance(after, str):
+                    raise TypeError("after must be a string or None")
+                if (
+                    after != after.strip().lower()
+                    or not after.startswith(f"{_WORKSPACE_STATE_NAMESPACE}:record.")
+                    or len(after) > 512
+                ):
+                    raise ValueError("after is not a valid workspace cleanup cursor")
             if (
-                after != after.strip().lower()
-                or not after.startswith(f"{_WORKSPACE_STATE_NAMESPACE}:record.")
-                or len(after) > 512
+                isinstance(max_records, bool)
+                or not isinstance(max_records, int)
+                or not 1 <= max_records <= MAX_WORKSPACE_CLEANUP_RECORDS
             ):
-                raise ValueError("after is not a valid workspace cleanup cursor")
-        if (
-            isinstance(max_records, bool)
-            or not isinstance(max_records, int)
-            or not 1 <= max_records <= MAX_WORKSPACE_CLEANUP_RECORDS
-        ):
-            raise ValueError("max_records is outside supported cleanup bounds")
+                raise ValueError("max_records is outside supported cleanup bounds")
 
-        self._ensure_open()
-        state_store = self._state_store
-        if not isinstance(state_store, _BoundedWorkspaceStateStore):
-            raise AgentServiceUnavailableError()
+            self._ensure_open()
+            state_store = self._state_store
+            if not isinstance(state_store, _BoundedWorkspaceStateStore):
+                raise AgentServiceUnavailableError()
 
-        transaction = state_store.bounded_read_transaction()
-        if not isinstance(transaction, _BoundedWorkspaceStatePagedReadTransaction):
-            raise AgentServiceUnavailableError()
+            transaction = state_store.bounded_read_transaction()
+            if not isinstance(transaction, _BoundedWorkspaceStatePagedReadTransaction):
+                raise AgentServiceUnavailableError()
 
-        page: tuple[StateRecord[object], ...] = ()
-        now: datetime | None = None
-        try:
-            await transaction.__aenter__()
-            now = _now(self._clock)
-            page = await transaction.list_bounded_page(
-                namespace=_WORKSPACE_STATE_NAMESPACE,
-                prefix="record.",
-                after=after,
-                limit=max_records,
-            )
-            if not isinstance(page, tuple):
-                raise AgentCodecError("workspace cleanup page is invalid")
-            if len(page) > max_records:
-                raise AgentLimitExceededError()
-
-            previous_cursor = after
-            for page_item in page:
-                if not isinstance(page_item, StateRecord):
-                    raise AgentCodecError("workspace cleanup page is invalid")
-                canonical = page_item.key.canonical
-                if (
-                    not canonical.startswith(f"{_WORKSPACE_STATE_NAMESPACE}:record.")
-                    or len(canonical) > 512
-                    or (previous_cursor is not None and canonical <= previous_cursor)
-                ):
-                    raise AgentCodecError("workspace cleanup page is invalid")
-                previous_cursor = canonical
-
-            await transaction.commit()
-        except asyncio.CancelledError:
-            await self._rollback_after_cancellation(transaction)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            raise _safe_failure(exception) from None
-
-        assert now is not None
-        next_cursor = page[-1].key.canonical if len(page) == max_records else None
-        cleaned = 0
-
-        for page_item in page:
+            page: tuple[StateRecord[object], ...] = ()
+            now: datetime | None = None
             try:
-                candidate, _candidate_backing = _decode_record(
-                    page_item.value,
-                    limits=self._limits,
-                    now=now,
+                await transaction.__aenter__()
+                self._ensure_open()
+                now = _now(self._clock)
+                page = await transaction.list_bounded_page(
+                    namespace=_WORKSPACE_STATE_NAMESPACE,
+                    prefix="record.",
+                    after=after,
+                    limit=max_records,
                 )
-                _require_state_identity(candidate, state_key=page_item.key)
-                if (
-                    candidate.scope.namespace != namespace
-                    or candidate.status is not ArtifactStatus.ACTIVE
-                    or candidate.expires_at > now
-                ):
-                    continue
+                if not isinstance(page, tuple):
+                    raise AgentCodecError("workspace cleanup page is invalid")
+                if len(page) > max_records:
+                    raise AgentLimitExceededError()
 
-                record_key = _record_key(candidate.scope, candidate.artifact_id)
-                current_stored = await state_store.get(record_key)
-                if current_stored is None:
-                    continue
+                previous_cursor = after
+                for page_item in page:
+                    if not isinstance(page_item, StateRecord):
+                        raise AgentCodecError("workspace cleanup page is invalid")
+                    canonical = page_item.key.canonical
+                    if (
+                        not canonical.startswith(f"{_WORKSPACE_STATE_NAMESPACE}:record.")
+                        or len(canonical) > 512
+                        or (previous_cursor is not None and canonical <= previous_cursor)
+                    ):
+                        raise AgentCodecError("workspace cleanup page is invalid")
+                    previous_cursor = canonical
 
-                current, current_backing = _decode_record(
-                    current_stored.value,
-                    limits=self._limits,
-                    now=now,
-                    expected_scope=candidate.scope,
-                    expected_artifact_id=candidate.artifact_id,
-                )
-                _require_state_identity(current, state_key=current_stored.key)
-                if (
-                    current.scope.namespace != namespace
-                    or current.status is not ArtifactStatus.ACTIVE
-                    or current.expires_at > now
-                ):
-                    continue
-                assert current_backing is not None
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                await self._rollback_after_cancellation(transaction)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                raise _safe_failure(exception) from None
 
-                stored_ledger = await state_store.get(_ledger_key(current.scope))
-                if stored_ledger is None:
-                    raise AgentCodecError("workspace identity ledger is invalid")
-                ledger = _decode_ledger(
-                    stored_ledger.value,
-                    expected_scope=current.scope,
-                    limits=self._limits,
-                )
-                if current.artifact_id not in ledger:
-                    raise AgentCodecError("workspace identity ledger is invalid")
+            self._ensure_open()
+            assert now is not None
+            next_cursor = page[-1].key.canonical if len(page) == max_records else None
+            cleaned = 0
 
-                # Expired artifacts are already logically invisible. Delete their
-                # immutable old bytes first, then conditionally tombstone metadata.
-                # Every later artifact version has a distinct backing key.
+            for page_item in page:
                 try:
-                    await self._backing.delete(current_backing)
+                    self._ensure_open()
+                    candidate, _candidate_backing = _decode_record(
+                        page_item.value,
+                        limits=self._limits,
+                        now=now,
+                    )
+                    _require_state_identity(candidate, state_key=page_item.key)
+                    if (
+                        candidate.scope.namespace != namespace
+                        or candidate.status is not ArtifactStatus.ACTIVE
+                        or candidate.expires_at > now
+                    ):
+                        continue
+
+                    record_key = _record_key(candidate.scope, candidate.artifact_id)
+                    current_stored = await state_store.get(record_key)
+                    self._ensure_open()
+                    if current_stored is None:
+                        continue
+
+                    current, current_backing = _decode_record(
+                        current_stored.value,
+                        limits=self._limits,
+                        now=now,
+                        expected_scope=candidate.scope,
+                        expected_artifact_id=candidate.artifact_id,
+                    )
+                    _require_state_identity(current, state_key=current_stored.key)
+                    if (
+                        current.scope.namespace != namespace
+                        or current.status is not ArtifactStatus.ACTIVE
+                        or current.expires_at > now
+                    ):
+                        continue
+                    assert current_backing is not None
+
+                    stored_ledger = await state_store.get(_ledger_key(current.scope))
+                    self._ensure_open()
+                    if stored_ledger is None:
+                        raise AgentCodecError("workspace identity ledger is invalid")
+                    ledger = _decode_ledger(
+                        stored_ledger.value,
+                        expected_scope=current.scope,
+                        limits=self._limits,
+                    )
+                    if current.artifact_id not in ledger:
+                        raise AgentCodecError("workspace identity ledger is invalid")
+
+                    # Expired artifacts are already logically invisible. Delete their
+                    # immutable old bytes first, then conditionally tombstone metadata.
+                    # Every later artifact version has a distinct backing key.
+                    try:
+                        await self._backing.delete(current_backing)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exception:
+                        raise _safe_backing_failure(exception) from None
+
+                    self._ensure_open()
+                    tombstone = _tombstone(current, now=now, limits=self._limits)
+                    try:
+                        await state_store.put(
+                            record_key,
+                            _encode_record(tombstone, None),
+                            expected_version=current_stored.version,
+                            ttl=self._limits.retention.tombstone_retention,
+                        )
+                    except StateConflictError:
+                        # A concurrent exact mutation won. The removed backing key
+                        # belongs only to the stale immutable version.
+                        continue
+                    self._ensure_open()
+                    cleaned += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception as exception:
-                    raise _safe_backing_failure(exception) from None
+                    raise _safe_failure(exception) from None
 
-                tombstone = _tombstone(current, now=now, limits=self._limits)
-                try:
-                    await state_store.put(
-                        record_key,
-                        _encode_record(tombstone, None),
-                        expected_version=current_stored.version,
-                        ttl=self._limits.retention.tombstone_retention,
-                    )
-                except StateConflictError:
-                    # A concurrent exact mutation won. The removed backing key
-                    # belongs only to the stale immutable version.
-                    continue
-                cleaned += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exception:
-                raise _safe_failure(exception) from None
-
-        return next_cursor, len(page), cleaned
+            self._ensure_open()
+            return next_cursor, len(page), cleaned
 
     async def administration_scan(
         self,
@@ -1311,138 +1441,168 @@ class StateStoreWorkspaceStore:
     ) -> WorkspaceAdministrationScan:
         """Scan one exact scope through a finite content-free administration page."""
 
-        if not isinstance(scope, WorkspaceScope):
-            raise TypeError("scope must be WorkspaceScope")
-        if (
-            isinstance(max_records, bool)
-            or not isinstance(max_records, int)
-            or not 1 <= max_records <= MAX_WORKSPACE_ADMINISTRATION_RECORDS
-        ):
-            raise ValueError("max_records is outside supported administration bounds")
-        self._ensure_open()
-        state_store = self._state_store
-        if not isinstance(state_store, _BoundedWorkspaceStateStore):
-            raise AgentServiceUnavailableError()
-        transaction = state_store.bounded_read_transaction()
-        if not isinstance(transaction, _BoundedWorkspaceStatePagedReadTransaction):
-            raise AgentServiceUnavailableError()
+        with self._operation():
+            if not isinstance(scope, WorkspaceScope):
+                raise TypeError("scope must be WorkspaceScope")
+            if (
+                isinstance(max_records, bool)
+                or not isinstance(max_records, int)
+                or not 1 <= max_records <= MAX_WORKSPACE_ADMINISTRATION_RECORDS
+            ):
+                raise ValueError("max_records is outside supported administration bounds")
+            self._ensure_open()
+            state_store = self._state_store
+            if not isinstance(state_store, _BoundedWorkspaceStateStore):
+                raise AgentServiceUnavailableError()
+            transaction = state_store.bounded_read_transaction()
+            if not isinstance(transaction, _BoundedWorkspaceStatePagedReadTransaction):
+                raise AgentServiceUnavailableError()
 
-        result: WorkspaceAdministrationScan | None = None
-        try:
-            await transaction.__aenter__()
-            now = _now(self._clock)
+            result: WorkspaceAdministrationScan | None = None
+            try:
+                await transaction.__aenter__()
+                self._ensure_open()
+                now = _now(self._clock)
 
-            ledger_key = _ledger_key(scope)
-            ledger_page = await transaction.list_bounded(
-                namespace=_WORKSPACE_STATE_NAMESPACE,
-                prefix=ledger_key.name,
-                limit=2,
-            )
-            if not isinstance(ledger_page, tuple) or len(ledger_page) > 1:
-                raise AgentCodecError("workspace administration ledger page is invalid")
-            if ledger_page:
-                stored_ledger = ledger_page[0]
-                if (
-                    not isinstance(stored_ledger, StateRecord)
-                    or stored_ledger.key.canonical != ledger_key.canonical
-                ):
+                ledger_key = _ledger_key(scope)
+                ledger_page = await transaction.list_bounded(
+                    namespace=_WORKSPACE_STATE_NAMESPACE,
+                    prefix=ledger_key.name,
+                    limit=2,
+                )
+                if not isinstance(ledger_page, tuple) or len(ledger_page) > 1:
                     raise AgentCodecError("workspace administration ledger page is invalid")
-                ledger = _decode_ledger(
-                    stored_ledger.value,
-                    expected_scope=scope,
-                    limits=self._limits,
+                if ledger_page:
+                    stored_ledger = ledger_page[0]
+                    if (
+                        not isinstance(stored_ledger, StateRecord)
+                        or stored_ledger.key.canonical != ledger_key.canonical
+                    ):
+                        raise AgentCodecError("workspace administration ledger page is invalid")
+                    ledger = _decode_ledger(
+                        stored_ledger.value,
+                        expected_scope=scope,
+                        limits=self._limits,
+                    )
+                else:
+                    ledger = frozenset()
+
+                page = await transaction.list_bounded_page(
+                    namespace=_WORKSPACE_STATE_NAMESPACE,
+                    prefix=_record_prefix(scope),
+                    after=None,
+                    limit=max_records + 1,
                 )
-            else:
-                ledger = frozenset()
-
-            page = await transaction.list_bounded_page(
-                namespace=_WORKSPACE_STATE_NAMESPACE,
-                prefix=_record_prefix(scope),
-                after=None,
-                limit=max_records + 1,
-            )
-            if not isinstance(page, tuple):
-                raise AgentCodecError("workspace administration page is invalid")
-            if len(page) > max_records + 1:
-                raise AgentLimitExceededError()
-
-            selected = page[:max_records]
-            expected_prefix = f"{_WORKSPACE_STATE_NAMESPACE}:{_record_prefix(scope)}"
-            previous_cursor: str | None = None
-            active_artifacts = 0
-            active_bytes = 0
-            expired_artifacts = 0
-            tombstones = 0
-            for stored in selected:
-                if not isinstance(stored, StateRecord):
+                if not isinstance(page, tuple):
                     raise AgentCodecError("workspace administration page is invalid")
-                canonical = stored.key.canonical
-                if (
-                    not canonical.startswith(expected_prefix)
-                    or len(canonical) > 512
-                    or (previous_cursor is not None and canonical <= previous_cursor)
-                ):
-                    raise AgentCodecError("workspace administration page is invalid")
-                previous_cursor = canonical
-                record, _backing_key = _decode_record(
-                    stored.value,
-                    limits=self._limits,
-                    now=now,
-                    expected_scope=scope,
+                if len(page) > max_records + 1:
+                    raise AgentLimitExceededError()
+
+                selected = page[:max_records]
+                expected_prefix = f"{_WORKSPACE_STATE_NAMESPACE}:{_record_prefix(scope)}"
+                previous_cursor: str | None = None
+                active_artifacts = 0
+                active_bytes = 0
+                expired_artifacts = 0
+                tombstones = 0
+                for stored in selected:
+                    if not isinstance(stored, StateRecord):
+                        raise AgentCodecError("workspace administration page is invalid")
+                    canonical = stored.key.canonical
+                    if (
+                        not canonical.startswith(expected_prefix)
+                        or len(canonical) > 512
+                        or (previous_cursor is not None and canonical <= previous_cursor)
+                    ):
+                        raise AgentCodecError("workspace administration page is invalid")
+                    previous_cursor = canonical
+                    record, _backing_key = _decode_record(
+                        stored.value,
+                        limits=self._limits,
+                        now=now,
+                        expected_scope=scope,
+                    )
+                    _require_state_identity(record, state_key=stored.key)
+                    if record.artifact_id not in ledger:
+                        raise AgentCodecError("workspace identity ledger is invalid")
+                    if record.status is ArtifactStatus.TOMBSTONED:
+                        tombstones += 1
+                        continue
+                    if record.expires_at <= now:
+                        expired_artifacts += 1
+                        continue
+                    active_artifacts += 1
+                    active_bytes += record.byte_length
+                    if (
+                        active_artifacts > self._limits.max_artifacts_per_scope
+                        or active_bytes > self._limits.max_total_bytes_per_scope
+                    ):
+                        raise AgentCodecError("workspace administration evidence is invalid")
+
+                result = WorkspaceAdministrationScan(
+                    scope=scope,
+                    scanned_records=len(selected),
+                    active_artifacts=active_artifacts,
+                    active_bytes=active_bytes,
+                    expired_artifacts=expired_artifacts,
+                    tombstones=tombstones,
+                    truncated=len(page) > max_records,
+                    created_at=now,
                 )
-                _require_state_identity(record, state_key=stored.key)
-                if record.artifact_id not in ledger:
-                    raise AgentCodecError("workspace identity ledger is invalid")
-                if record.status is ArtifactStatus.TOMBSTONED:
-                    tombstones += 1
-                    continue
-                if record.expires_at <= now:
-                    expired_artifacts += 1
-                    continue
-                active_artifacts += 1
-                active_bytes += record.byte_length
-                if (
-                    active_artifacts > self._limits.max_artifacts_per_scope
-                    or active_bytes > self._limits.max_total_bytes_per_scope
-                ):
-                    raise AgentCodecError("workspace administration evidence is invalid")
+                await transaction.commit()
+                if transaction.state is not TransactionState.COMMITTED:
+                    raise AgentCodecError("workspace transaction commit is unconfirmed")
+            except asyncio.CancelledError:
+                await self._rollback_after_cancellation(transaction)
+                raise
+            except Exception as exception:
+                if transaction.state is TransactionState.OPEN:
+                    await self._best_effort_rollback(transaction)
+                self._record_unconfirmed_transaction(transaction)
+                raise _safe_failure(exception) from None
 
-            result = WorkspaceAdministrationScan(
-                scope=scope,
-                scanned_records=len(selected),
-                active_artifacts=active_artifacts,
-                active_bytes=active_bytes,
-                expired_artifacts=expired_artifacts,
-                tombstones=tombstones,
-                truncated=len(page) > max_records,
-                created_at=now,
-            )
-            await transaction.commit()
-        except asyncio.CancelledError:
-            await self._rollback_after_cancellation(transaction)
-            raise
-        except Exception as exception:
-            if transaction.state is TransactionState.OPEN:
-                await self._best_effort_rollback(transaction)
-            raise _safe_failure(exception) from None
+            assert result is not None
+            return result
 
-        assert result is not None
-        return result
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        try:
+            task = self._operations.begin(event=False)
+        except CoreAdmissionSealedError:
+            raise AgentServiceUnavailableError() from None
+        try:
+            yield
+        finally:
+            self._operations.finish(task)
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._owns_backing:
-            try:
-                await self._backing.close()
-            except Exception:
-                pass
-        if self._owns_state_store:
-            try:
-                await self._state_store.close()
-            except Exception:
-                pass
+        if self._operations.has_active_lineage():
+            raise ShutdownUnconfirmedError("cannot close workspace store from owned operation")
+        async with self._close_lock:
+            if self._closed:
+                return
+            if self.quarantined:
+                raise ShutdownUnconfirmedError("workspace transaction outcome unconfirmed")
+            await self._operations.seal_and_drain()
+            if self.quarantined:
+                raise ShutdownUnconfirmedError("workspace transaction outcome unconfirmed")
+            with self._operations.lineage_scope():
+                try:
+                    if self._owns_backing and not self._backing.closed:
+                        await self._backing.close()
+                        if not self._backing.closed:
+                            raise ShutdownUnconfirmedError("workspace backing closure unconfirmed")
+                    if self._owns_state_store and not self._state_store.closed:
+                        await self._state_store.close()
+                        if not self._state_store.closed:
+                            raise ShutdownUnconfirmedError("workspace state closure unconfirmed")
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    raise ShutdownUnconfirmedError(
+                        "workspace dependency closure unconfirmed"
+                    ) from None
+            self._closed = True
 
     async def _require_capacity(
         self,
@@ -1501,18 +1661,22 @@ class StateStoreWorkspaceStore:
         if artifact_id not in ledger:
             raise AgentCodecError("workspace identity ledger is invalid")
 
-    async def _write_and_verify_backing(
+    async def _create_and_verify_backing(
         self,
         key: WorkspaceBackingKey,
         content: bytes,
         *,
         record: ArtifactRecord,
+        on_created: Callable[[], None],
     ) -> None:
         try:
-            await self._backing.write(
+            if not isinstance(self._backing, ExclusiveWorkspaceBackingAdapter):
+                raise AgentServiceUnavailableError()
+            await self._backing.create(
                 key,
                 content,
                 expected_digest=record.content_digest,
+                on_created=on_created,
             )
             persisted = await self._backing.read(
                 key,
@@ -1543,14 +1707,23 @@ class StateStoreWorkspaceStore:
         except Exception:
             pass
 
-    @staticmethod
+    def _record_unconfirmed_transaction(self, transaction: _WorkspaceRollbackTransaction) -> None:
+        # Retain ownership and fail closed; never infer a rolled-back outcome
+        # from an exception or from an ordinary rollback return.
+        if transaction.state in (TransactionState.OPEN, TransactionState.INDETERMINATE):
+            if not any(item is transaction for item in self._unconfirmed_transactions):
+                self._unconfirmed_transactions.append(transaction)
+
     async def _best_effort_rollback(
+        self,
         transaction: _WorkspaceRollbackTransaction,
     ) -> None:
         try:
             await transaction.rollback()
         except Exception:
             pass
+        finally:
+            self._record_unconfirmed_transaction(transaction)
 
     async def _delete_obsolete_backing_after_commit(self, key: WorkspaceBackingKey) -> None:
         """Best-effort cleanup that preserves an already committed success outcome."""
@@ -1572,26 +1745,30 @@ class StateStoreWorkspaceStore:
         except Exception:
             pass
 
-    @staticmethod
     async def _rollback_after_cancellation(
+        self,
         transaction: _WorkspaceRollbackTransaction,
     ) -> None:
-        """Finish pre-commit rollback before propagating cancellation."""
+        """Attempt rollback before propagating cancellation; retain uncertainty.
 
-        if transaction.state is not TransactionState.OPEN:
-            return
+        Transactions belong to the task that entered them, so rollback must not
+        move to a helper task. Another cancellation leaves the outcome unconfirmed.
+        """
         try:
-            await _finish_despite_cancellation(transaction.rollback())
+            if transaction.state is TransactionState.OPEN:
+                await transaction.rollback()
         except asyncio.CancelledError:
             pass
         except Exception:
             pass
+        finally:
+            self._record_unconfirmed_transaction(transaction)
 
     def _active_physical_ttl(self) -> timedelta:
         return self._limits.retention.artifact_ttl + self._limits.retention.tombstone_retention
 
     def _ensure_open(self) -> None:
-        if self._closed or self._state_store.closed or self._backing.closed:
+        if self._closed or self.quarantined or self._state_store.closed or self._backing.closed:
             raise AgentServiceUnavailableError()
 
 

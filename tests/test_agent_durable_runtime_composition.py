@@ -76,6 +76,7 @@ from phoenix_os.control_plane.http import ControlPlaneHttpServer
 from phoenix_os.inference import ModelId, ModelProviderId
 from phoenix_os.policy import PolicyEngine, PrincipalType, SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 
 async def _base() -> tuple[Configuration, EventBus, Kernel, CapabilityRegistry]:
@@ -859,19 +860,12 @@ async def test_durable_stack_close_preserves_retention_recovery_storage_order(
         close_storage,
     )
 
-    with pytest.raises(
-        RuntimeError,
-        match="retention close failure",
-    ):
+    with pytest.raises(ShutdownUnconfirmedError):
         await stack.close()
 
-    assert calls == [
-        "retention",
-        "recovery",
-        "storage",
-    ]
-    assert store.closed
-    assert store.lease_manager.closed
+    assert calls == ["retention"]
+    assert not store.closed
+    assert not store.lease_manager.closed
 
 
 @pytest.mark.asyncio

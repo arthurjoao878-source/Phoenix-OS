@@ -23,6 +23,7 @@ from phoenix_os.agent.contracts import AgentRunId, AgentStepId, ToolCallId
 from phoenix_os.agent.durable_attempts import DurableExecutionAttemptRecorder
 from phoenix_os.agent.durable_contracts import (
     CheckpointNextOperation,
+    ExecutionAttemptId,
     ExecutionAttemptStatus,
     IndeterminateReason,
 )
@@ -34,6 +35,7 @@ _NOW = datetime(2026, 9, 12, 17, 0, tzinfo=UTC)
 _RUN_ID = AgentRunId(UUID("20000000-0000-4000-8000-000000000002"))
 _STEP_ID = AgentStepId(UUID("30000000-0000-4000-8000-000000000003"))
 _CALL_ID = ToolCallId(UUID("40000000-0000-4000-8000-000000000004"))
+_ATTEMPT_ID = ExecutionAttemptId(UUID("50000000-0000-4000-8000-000000000005"))
 _DIGEST_A = "sha256:" + ("a" * 64)
 _DIGEST_B = "sha256:" + ("b" * 64)
 _DIGEST_C = "sha256:" + ("c" * 64)
@@ -61,7 +63,7 @@ class _FakeGate:
     def __init__(self, binding: _FakeBinding, events: list[str], *, expose_started: bool = True):
         self.binding = binding
         self.events = events
-        self.attempt_id = "attempt"
+        self.attempt_id = _ATTEMPT_ID
         self.expose_started = expose_started
         self.started_checkpoint: SimpleNamespace | None = None
 
@@ -173,6 +175,7 @@ async def test_durable_patch_persists_prepared_and_started_before_physical_effec
 
     def fake_physical(*args: object, **kwargs: object) -> CheckoutPatchPhysicalCommitResult:
         events.append("physical-enter")
+        assert kwargs["attempt_token"] == _ATTEMPT_ID.value
         validator = kwargs["pre_effect_validator"]
         assert callable(validator)
         validator()

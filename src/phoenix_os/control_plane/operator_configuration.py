@@ -117,6 +117,8 @@ class OperatorProfileConfiguration:
     workspace_name: str
     context_paths: tuple[str, ...]
     allow_workspace_patch: bool
+    read_context_utf8: bool = False
+    native_tool_calling: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +223,8 @@ def project_operator_configuration(configuration: OperatorConfiguration) -> dict
             "workspace": profile.workspace_name,
             "context_paths": list(profile.context_paths),
             "allow_workspace_patch": profile.allow_workspace_patch,
+            **({"read_context_utf8": True} if profile.read_context_utf8 else {}),
+            **({"native_tool_calling": True} if profile.native_tool_calling else {}),
         }
         for profile in configuration.profiles
     }
@@ -413,7 +417,16 @@ def _compile_profiles(
         item = _mapping(value, "profile")
         _exact_keys(
             item,
-            frozenset({"model", "workspace", "context_paths", "allow_workspace_patch"}),
+            frozenset(
+                {
+                    "model",
+                    "workspace",
+                    "context_paths",
+                    "allow_workspace_patch",
+                    "read_context_utf8",
+                    "native_tool_calling",
+                }
+            ),
             "profile",
         )
         model_name = _identifier(item.get("model"), "model reference")
@@ -422,6 +435,16 @@ def _compile_profiles(
         allow_workspace_patch = item.get("allow_workspace_patch", False)
         if type(allow_workspace_patch) is not bool:
             raise OperatorConfigurationError("allow_workspace_patch must be a boolean")
+        read_context_utf8 = item.get("read_context_utf8", False)
+        if type(read_context_utf8) is not bool:
+            raise OperatorConfigurationError("read_context_utf8 must be a boolean")
+        if read_context_utf8 and allow_workspace_patch:
+            raise OperatorConfigurationError(
+                "experimental UTF-8 context requires a read-only profile"
+            )
+        native_tool_calling = item.get("native_tool_calling", False)
+        if type(native_tool_calling) is not bool:
+            raise OperatorConfigurationError("native_tool_calling must be a boolean")
         if model_name not in model_names:
             raise OperatorConfigurationError("profile references an unconfigured model")
         workspace = workspace_by_name.get(workspace_name)
@@ -443,6 +466,8 @@ def _compile_profiles(
                 workspace_name=workspace_name,
                 context_paths=context_paths,
                 allow_workspace_patch=allow_workspace_patch,
+                read_context_utf8=read_context_utf8,
+                native_tool_calling=native_tool_calling,
             )
         )
     return tuple(result)

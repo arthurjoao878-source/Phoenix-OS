@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+FAILURE_REASON_METADATA_KEY = "failure_reason"
+
 
 class AgentErrorCode(StrEnum):
     REGISTRY_CLOSED = "registry_closed"
@@ -34,6 +36,8 @@ class AgentError(Exception):
     """Base class for public agent failures without private model or tool content."""
 
     code = AgentErrorCode.TOOL_FAILED
+    # A fixed word more precise than the code; never model, tool, or file content.
+    failure_reason: str | None = None
 
 
 class AgentRegistryClosedError(AgentError):

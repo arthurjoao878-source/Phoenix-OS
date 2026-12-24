@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, cast, runtime_checkable
 
@@ -45,6 +46,7 @@ from phoenix_os.agent.contracts import (
     canonical_agent_json_bytes,
 )
 from phoenix_os.agent.errors import (
+    FAILURE_REASON_METADATA_KEY,
     AgentApprovalRejectedError,
     AgentAuthorizationRejectedError,
     AgentCancelledError,
@@ -103,7 +105,10 @@ from phoenix_os.authority import (
     AuthorityFreshnessValidator,
 )
 from phoenix_os.inference import InferenceRequest
+from phoenix_os.inference.errors import InferenceError, InferenceMalformedOutputError
 from phoenix_os.policy import SecurityContext
+
+_MAX_FAILURE_CAUSES = 8
 
 
 def _utc_now() -> datetime:
@@ -194,6 +199,26 @@ class AgentToolExecutionDriver(Protocol):
         cancellation: AgentCancellationToken,
         prepare_time: datetime,
     ) -> ToolInvocationResult: ...
+
+
+@runtime_checkable
+class AgentToolMessageProjector(Protocol):
+    """Optional server-owned projection after ordinary result validation."""
+
+    async def project_tool_message(
+        self, result: ToolInvocationResult, *, remaining_prompt_bytes: int
+    ) -> AgentMessage | None: ...
+
+    def clear_tool_message(self) -> None: ...
+
+
+@runtime_checkable
+class AgentToolApprovalHold(Protocol):
+    """Optional driver-owned authority kept current while an approval is pending."""
+
+    def hold_approval(
+        self, *, cancellation: AgentCancellationToken
+    ) -> AbstractAsyncContextManager[None]: ...
 
 
 @runtime_checkable
@@ -783,6 +808,7 @@ class AgentLoop:
                         state=state,
                         cancellation=token,
                         model_turn=model_turn,
+                        tool_execution_driver=_tool_execution_driver,
                     )
 
                 token.raise_if_cancelled()
@@ -947,7 +973,32 @@ class AgentLoop:
                     max_depth=request.limits.max_structured_depth,
                     max_items=request.limits.max_structured_items,
                 )
-                messages.append(_tool_message(tool_result))
+                projected = None
+                if isinstance(_tool_execution_driver, AgentToolMessageProjector):
+                    remaining = request.limits.max_prompt_bytes - sum(
+                        len(message.content.encode("utf-8")) for message in messages
+                    )
+                    if remaining < 0:
+                        raise AgentLimitExceededError()
+                    projected = await _tool_execution_driver.project_tool_message(
+                        tool_result, remaining_prompt_bytes=remaining
+                    )
+                if projected is not None:
+                    if (
+                        not isinstance(projected, AgentMessage)
+                        or projected.role is not AgentMessageRole.TOOL
+                        or projected.tool_call_id != tool_result.call_id
+                        or projected.metadata
+                        != {
+                            "tool_id": str(tool_result.tool_id),
+                            "trust": "untrusted_tool_output",
+                        }
+                    ):
+                        raise AgentStateConflictError()
+                    messages.append(projected)
+                    _require_prompt_limits(messages, request)
+                else:
+                    messages.append(_tool_message(tool_result))
         except AgentCancelledError:
             self._cancel_state(state)
             return self._result(
@@ -965,6 +1016,7 @@ class AgentLoop:
                 request,
                 state,
                 error_code=exception.code.value,
+                failure_reason=_failure_reason(exception),
             )
         except Exception:
             self._fail_state(state)
@@ -974,8 +1026,12 @@ class AgentLoop:
                 error_code=AgentErrorCode.SERVICE_UNAVAILABLE.value,
             )
         finally:
-            if run_lease is not None:
-                await run_lease.release()
+            try:
+                if isinstance(_tool_execution_driver, AgentToolMessageProjector):
+                    _tool_execution_driver.clear_tool_message()
+            finally:
+                if run_lease is not None:
+                    await run_lease.release()
 
     async def _authorize_run(
         self,
@@ -1086,6 +1142,7 @@ class AgentLoop:
         state: AgentRunStateMachine,
         cancellation: AgentCancellationToken,
         model_turn: int,
+        tool_execution_driver: AgentToolExecutionDriver | None,
     ) -> None:
         service = self._approval_service
         resolver = self._approval_resolver
@@ -1122,12 +1179,17 @@ class AgentLoop:
             context,
         )
         try:
-            evidence = await _await_approval(
-                resolver.resolve(challenge),
-                timeout_seconds=state.budget.approval_timeout_seconds(now=self._now()),
-                cancellation_grace=state.budget.limits.cancellation_grace.total_seconds(),
-                cancellation=cancellation,
-            )
+            async with (
+                tool_execution_driver.hold_approval(cancellation=cancellation)
+                if isinstance(tool_execution_driver, AgentToolApprovalHold)
+                else nullcontext()
+            ):
+                evidence = await _await_approval(
+                    resolver.resolve(challenge),
+                    timeout_seconds=state.budget.approval_timeout_seconds(now=self._now()),
+                    cancellation_grace=state.budget.limits.cancellation_grace.total_seconds(),
+                    cancellation=cancellation,
+                )
             if not isinstance(evidence, ToolApprovalEvidence):
                 raise AgentApprovalRejectedError()
         except BaseException as exception:
@@ -1320,6 +1382,7 @@ class AgentLoop:
         *,
         final_output: str | None = None,
         error_code: str | None = None,
+        failure_reason: str | None = None,
     ) -> AgentRunResult:
         snapshot = state.snapshot()
         return AgentRunResult(
@@ -1331,6 +1394,9 @@ class AgentLoop:
             error_code=error_code,
             started_at=request.created_at,
             completed_at=max(request.created_at, snapshot.updated_at, self._now()),
+            metadata=(
+                {} if failure_reason is None else {FAILURE_REASON_METADATA_KEY: failure_reason}
+            ),
         )
 
     def _cancel_state(self, state: AgentRunStateMachine) -> None:
@@ -1372,6 +1438,24 @@ def _operation_failure(exception: BaseException) -> tuple[AgentOperationOutcome,
         )
         return outcome, exception.code.value
     return AgentOperationOutcome.FAILED, AgentErrorCode.SERVICE_UNAVAILABLE.value
+
+
+def _failure_reason(exception: AgentError) -> str | None:
+    """Return one fixed word when the cause says more than the public error code."""
+
+    current: BaseException | None = exception
+    # Each layer may wrap the cause once more; the bound also ends a cyclic chain.
+    for _ in range(_MAX_FAILURE_CAUSES):
+        if isinstance(current, AgentError) and current.failure_reason is not None:
+            return current.failure_reason
+        if isinstance(current, InferenceMalformedOutputError) and current.problem is not None:
+            return current.problem.value
+        if isinstance(current, InferenceError):
+            return f"model_{current.code.value}"
+        if current is None:
+            break
+        current = current.__cause__
+    return None
 
 
 def _tool_message(result: ToolInvocationResult) -> AgentMessage:

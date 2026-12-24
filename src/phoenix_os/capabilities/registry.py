@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from phoenix_os._core_operation_drain import CoreAdmissionSealedError, CoreOperationDrain
 from phoenix_os.capabilities.contracts import (
     CapabilityContext,
     CapabilityDescriptor,
@@ -64,11 +65,72 @@ class CapabilityRegistry:
         self._by_id: dict[UUID, str] = {}
         self._sequence = 0
         self._closed = False
+        self._closing = False
+        self._invocations_sealed = False
         self._lock = asyncio.Lock()
+        self._active_tasks: dict[asyncio.Task[object], int] = {}
+        self._core_drain: CoreOperationDrain | None = None
+        self._drained = asyncio.Event()
+        self._drained.set()
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def closing(self) -> bool:
+        return self._closing and not self._closed
+
+    @property
+    def invocations_sealed(self) -> bool:
+        return self._invocations_sealed or (
+            self._core_drain is not None and self._core_drain.sealed
+        )
+
+    def _require_drain_bindable(self) -> None:
+        if (
+            self._core_drain is not None
+            or self._active_tasks
+            or self._invocations_sealed
+            or self._closing
+            or self._closed
+        ):
+            raise RuntimeError("core resource is not available for runtime ownership")
+
+    def _bind_core_drain(self, drain: CoreOperationDrain) -> None:
+        self._require_drain_bindable()
+        self._core_drain = drain
+
+    def active_in_current_task(self) -> bool:
+        return asyncio.current_task() in self._active_tasks
+
+    def _begin_operation(self) -> asyncio.Task[object]:
+        self._ensure_open()
+        if self._invocations_sealed:
+            raise CapabilityRegistryClosedError("capability invocation admission is sealed")
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("operation requires an asyncio task")
+        if self._core_drain is not None:
+            try:
+                self._core_drain.begin(event=False)
+            except CoreAdmissionSealedError as exc:
+                raise CapabilityRegistryClosedError("runtime core admission is sealed") from exc
+        self._active_tasks[task] = self._active_tasks.get(task, 0) + 1
+        self._drained.clear()
+        return task
+
+    def _finish_operation(self, task: asyncio.Task[object]) -> None:
+        # No await: cancellation cannot interrupt accounting.
+        depth = self._active_tasks[task]
+        if depth == 1:
+            del self._active_tasks[task]
+        else:
+            self._active_tasks[task] = depth - 1
+        if not self._active_tasks:
+            self._drained.set()
+        if self._core_drain is not None:
+            self._core_drain.finish(task)
 
     async def register(
         self,
@@ -133,92 +195,135 @@ class CapabilityRegistry:
         if deadline is not None and deadline <= 0:
             raise ValueError("deadline must be greater than zero")
 
+        if self._invocations_sealed:
+            raise CapabilityRegistryClosedError("capability invocation admission is sealed")
         registered = await self._resolve(name)
-        invocation = CapabilityInvocation(
-            capability=registered.descriptor.name,
-            arguments={} if arguments is None else arguments,
-            context=CapabilityContext() if context is None else context,
-        )
-        await self._emit("capability.invocation.received", invocation)
-
+        owner = self._begin_operation()
         try:
-            permission = await self._permission_policy.decide(
-                invocation,
-                registered.descriptor,
+            invocation = CapabilityInvocation(
+                capability=registered.descriptor.name,
+                arguments={} if arguments is None else arguments,
+                context=CapabilityContext() if context is None else context,
             )
-        except asyncio.CancelledError:
-            await self._emit("capability.invocation.cancelled", invocation)
-            raise
-        except Exception as exception:
-            await self._emit_failure(invocation, CapabilityPolicyError.code)
-            raise CapabilityPolicyError("permission policy evaluation failed") from exception
+            await self._emit("capability.invocation.received", invocation)
 
-        if permission.status is PermissionStatus.DENY:
+            try:
+                permission = await self._permission_policy.decide(
+                    invocation,
+                    registered.descriptor,
+                )
+            except asyncio.CancelledError:
+                await self._emit("capability.invocation.cancelled", invocation)
+                raise
+            except Exception as exception:
+                await self._emit_failure(invocation, CapabilityPolicyError.code)
+                raise CapabilityPolicyError("permission policy evaluation failed") from exception
+
+            if permission.status is PermissionStatus.DENY:
+                await self._emit(
+                    "capability.permission.denied",
+                    invocation,
+                    {"reason": permission.reason},
+                )
+                raise CapabilityPermissionDeniedError(
+                    permission.reason or "capability permission denied"
+                )
+            await self._emit("capability.permission.allowed", invocation)
+
+            try:
+                confirmation = await self._confirmation_policy.decide(
+                    invocation,
+                    registered.descriptor,
+                )
+            except asyncio.CancelledError:
+                await self._emit("capability.invocation.cancelled", invocation)
+                raise
+            except Exception as exception:
+                await self._emit_failure(invocation, CapabilityPolicyError.code)
+                raise CapabilityPolicyError("confirmation policy evaluation failed") from exception
+
+            if (
+                confirmation.status is ConfirmationStatus.REQUIRED
+                and not invocation.context.confirmed
+            ):
+                await self._emit(
+                    "capability.confirmation.required",
+                    invocation,
+                    {"reason": confirmation.reason},
+                )
+                raise CapabilityConfirmationRequiredError(
+                    confirmation.reason or "explicit capability confirmation required"
+                )
+
+            effective_timeout = (
+                deadline if deadline is not None else registered.descriptor.default_timeout
+            )
+            await self._emit("capability.invocation.started", invocation)
+
+            try:
+                output = await self._execute(
+                    registered.provider,
+                    invocation,
+                    effective_timeout,
+                )
+            except asyncio.CancelledError:
+                await self._emit("capability.invocation.cancelled", invocation)
+                raise
+            except TimeoutError as exception:
+                await self._emit_failure(invocation, CapabilityDeadlineExceededError.code)
+                raise CapabilityDeadlineExceededError(
+                    "capability execution deadline exceeded"
+                ) from exception
+            except Exception as exception:
+                await self._emit_failure(invocation, CapabilityExecutionError.code)
+                raise CapabilityExecutionError("capability execution failed") from exception
+
+            result = CapabilityResult(invocation_id=invocation.id, output=output)
             await self._emit(
-                "capability.permission.denied",
+                "capability.invocation.completed",
                 invocation,
-                {"reason": permission.reason},
+                {"output_keys": tuple(sorted(output))},
             )
-            raise CapabilityPermissionDeniedError(
-                permission.reason or "capability permission denied"
-            )
-        await self._emit("capability.permission.allowed", invocation)
+            return result
+        finally:
+            self._finish_operation(owner)
 
-        try:
-            confirmation = await self._confirmation_policy.decide(
-                invocation,
-                registered.descriptor,
+    async def quiesce_invocations(self) -> None:
+        if self._core_drain is not None and not self._core_drain.lifecycle_owned_by_current_task():
+            raise CapabilityRegistryClosedError("runtime owns core resource shutdown")
+        # Keep registration cleanup available to component stop hooks.
+        if self.active_in_current_task() or (
+            self._core_drain is not None and self._core_drain.active_in_current_task()
+        ):
+            raise CapabilityRegistryClosedError(
+                "cannot drain capability registry from an active invocation"
             )
-        except asyncio.CancelledError:
-            await self._emit("capability.invocation.cancelled", invocation)
-            raise
-        except Exception as exception:
-            await self._emit_failure(invocation, CapabilityPolicyError.code)
-            raise CapabilityPolicyError("confirmation policy evaluation failed") from exception
-
-        if confirmation.status is ConfirmationStatus.REQUIRED and not invocation.context.confirmed:
-            await self._emit(
-                "capability.confirmation.required",
-                invocation,
-                {"reason": confirmation.reason},
-            )
-            raise CapabilityConfirmationRequiredError(
-                confirmation.reason or "explicit capability confirmation required"
-            )
-
-        effective_timeout = (
-            deadline if deadline is not None else registered.descriptor.default_timeout
-        )
-        await self._emit("capability.invocation.started", invocation)
-
-        try:
-            output = await self._execute(
-                registered.provider,
-                invocation,
-                effective_timeout,
-            )
-        except asyncio.CancelledError:
-            await self._emit("capability.invocation.cancelled", invocation)
-            raise
-        except TimeoutError as exception:
-            await self._emit_failure(invocation, CapabilityDeadlineExceededError.code)
-            raise CapabilityDeadlineExceededError(
-                "capability execution deadline exceeded"
-            ) from exception
-        except Exception as exception:
-            await self._emit_failure(invocation, CapabilityExecutionError.code)
-            raise CapabilityExecutionError("capability execution failed") from exception
-
-        result = CapabilityResult(invocation_id=invocation.id, output=output)
-        await self._emit(
-            "capability.invocation.completed",
-            invocation,
-            {"output_keys": tuple(sorted(output))},
-        )
-        return result
+        async with self._lock:
+            self._invocations_sealed = True
+        await self._drained.wait()
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        if self._core_drain is not None and not self._core_drain.lifecycle_owned_by_current_task():
+            raise CapabilityRegistryClosedError("runtime owns core resource shutdown")
+        # Reject reentrant close rather than awaiting this task's own work.
+        if self.active_in_current_task() or (
+            self._core_drain is not None and self._core_drain.active_in_current_task()
+        ):
+            raise CapabilityRegistryClosedError(
+                "cannot close capability registry from an active operation"
+            )
         async with self._lock:
+            if self._closed:
+                return
+            self._closing = True
+            self._invocations_sealed = True
+        # Cancellation leaves admission sealed; another caller can retry.
+        await self._drained.wait()
+        async with self._lock:
+            if self._closed:
+                return
             self._by_name.clear()
             self._by_id.clear()
             self._closed = True
@@ -287,5 +392,5 @@ class CapabilityRegistry:
         )
 
     def _ensure_open(self) -> None:
-        if self._closed:
-            raise CapabilityRegistryClosedError("capability registry is closed")
+        if self._closing or self._closed:
+            raise CapabilityRegistryClosedError("capability registry is closing or closed")

@@ -47,6 +47,7 @@ from phoenix_os.events import Event, EventBus
 from phoenix_os.observability import InMemorySink, ObservabilityHub
 from phoenix_os.policy import PrincipalType, SecurityContext
 from phoenix_os.runtime import RuntimeContext
+from phoenix_os.runtime.errors import ShutdownUnconfirmedError
 
 _NOW = datetime(2026, 8, 14, 6, tzinfo=UTC)
 _ARTIFACT_ID = ArtifactId(UUID("e0000000-0000-0000-0000-000000000031"))
@@ -530,14 +531,19 @@ async def test_observer_shutdown_releases_worker_after_suppressed_cancellation(
     )
     await asyncio.wait_for(delivery_started.wait(), timeout=1)
 
-    await asyncio.wait_for(observer.close(), timeout=0.5)
-    await asyncio.wait_for(cancellation_seen.wait(), timeout=0.5)
-    assert observer.closed is True
-    assert worker.done() is False
-
-    release_delivery.set()
-    await asyncio.wait_for(worker, timeout=1)
-    assert worker.done() is True
+    try:
+        with pytest.raises(ShutdownUnconfirmedError):
+            await asyncio.wait_for(observer.close(), timeout=0.5)
+        await asyncio.wait_for(cancellation_seen.wait(), timeout=0.5)
+        assert observer.closed is False
+        assert observer.running is False
+        assert observer._worker is worker
+        assert worker.done() is False
+    finally:
+        release_delivery.set()
+        await asyncio.wait_for(worker, timeout=1)
+        await observer.close()
+    assert worker.done() is True and observer.closed is True
 
 
 def test_workspace_observation_rejects_unbounded_reason_code() -> None:

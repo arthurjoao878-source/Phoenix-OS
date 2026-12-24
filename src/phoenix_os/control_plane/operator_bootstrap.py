@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from phoenix_os.agent.authorization import AGENT_RUN_ACTION, TOOL_INVOKE_ACTION
-from phoenix_os.agent.durable_authorization import AGENT_CANCEL_ACTION
+from phoenix_os.agent.durable_authorization import AGENT_CANCEL_ACTION, AGENT_RESUME_ACTION
 from phoenix_os.agent.workspace_authorization import (
     WORKSPACE_LIST_ACTION,
     WORKSPACE_PATCH_ACTION,
@@ -165,6 +165,7 @@ def _task_permissions(configuration: OperatorConfiguration) -> frozenset[str]:
     permissions = {
         AGENT_RUN_ACTION,
         AGENT_CANCEL_ACTION,
+        AGENT_RESUME_ACTION,
         INFERENCE_MODEL_ACTION,
         TOOL_INVOKE_ACTION,
         WORKSPACE_LIST_ACTION,

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -30,6 +31,9 @@ MAX_CHECKOUT_LOGICAL_SEGMENT_BYTES: Final = 255
 _WORKSPACE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PORTABLE_LOGICAL_SEGMENT = re.compile(r"^[a-z0-9._-]+$")
 _RESERVED_COMPONENTS = frozenset({".git", ".hg", ".svn"})
+_PATCH_TEMP_NAME = re.compile(r"^\.phoenix-patch-[0-9a-f]{32}\.tmp$")
+# SQLite keeps live state in these files beside a protected database.
+_PROTECTED_PATH_SUFFIXES = ("", "-wal", "-shm", "-journal")
 _WINDOWS_RESERVED_STEMS = frozenset(
     {
         "con",
@@ -40,6 +44,12 @@ _WINDOWS_RESERVED_STEMS = frozenset(
         *(f"lpt{index}" for index in range(1, 10)),
     }
 )
+
+
+class CheckoutTargetUnavailableError(AgentCodecError):
+    """The requested file or directory cannot be used; the checkout itself is healthy."""
+
+    failure_reason = "target_unavailable"
 
 
 class CheckoutEntryCategory(StrEnum):
@@ -210,6 +220,8 @@ class CheckoutReadResult:
             raise ValueError("text does not match snapshot byte length")
         if "\x00" in self.text:
             raise ValueError("text contains NUL")
+        if "sha256:" + hashlib.sha256(encoded).hexdigest() != self.snapshot.content_digest:
+            raise ValueError("text does not match snapshot content digest")
 
 
 def checkout_prefix_resource(
@@ -264,8 +276,10 @@ class RegisteredDevelopmentCheckoutAdapter:
 
         self._root = configured
         self._registration = registration
-        self._protected_paths = tuple(
-            _canonical_native_protection(value, label="protected path") for value in protected_paths
+        self._protected_paths = frozenset(
+            _canonical_native_protection(value, label="protected path") + suffix
+            for value in protected_paths
+            for suffix in _PROTECTED_PATH_SUFFIXES
         )
         self._protected_roots = tuple(
             _canonical_native_protection(value, label="protected root") for value in protected_roots
@@ -288,9 +302,6 @@ class RegisteredDevelopmentCheckoutAdapter:
     ) -> CheckoutListResult:
         self._ensure_open()
         canonical = _canonical_logical_path(prefix, label="checkout list prefix")
-        self._require_read_eligible(canonical)
-        if _is_reserved_logical_path(canonical):
-            raise AgentCodecError("checkout list target is protected")
         if (
             isinstance(max_entries, bool)
             or not isinstance(max_entries, int)
@@ -298,11 +309,7 @@ class RegisteredDevelopmentCheckoutAdapter:
         ):
             raise ValueError("max_entries is out of bounds")
 
-        self._require_current_root()
-        target = self._confined_target(canonical)
-        self._require_not_native_protected(target)
-        self._require_safe_parent_chain(target.parent)
-        before = _require_safe_directory(target)
+        target, before = self._locate(canonical, _require_safe_directory)
 
         candidates: list[CheckoutListEntry] = []
         excluded = 0
@@ -395,16 +402,7 @@ class RegisteredDevelopmentCheckoutAdapter:
             effective_content_limit = max_content_bytes
 
         canonical = _canonical_logical_path(logical_path, label="checkout read path")
-        self._require_read_eligible(canonical)
-        if _is_reserved_logical_path(canonical):
-            raise AgentCodecError("checkout read target is protected")
-
-        self._require_current_root()
-        target = self._confined_target(canonical)
-        self._require_not_native_protected(target)
-        self._require_safe_parent_chain(target.parent)
-
-        before = _require_safe_regular_file(target)
+        target, before = self._locate(canonical, _require_safe_regular_file)
         if before.st_size > MAX_CHECKOUT_TEXT_READ_BYTES:
             raise AgentCodecError("checkout read exceeds supported bounds")
         if before.st_size > effective_content_limit:
@@ -462,6 +460,27 @@ class RegisteredDevelopmentCheckoutAdapter:
         if _identity_digest("root", info) != self._registration.root_identity:
             raise AgentStateConflictError()
 
+    def _locate(
+        self,
+        canonical: str,
+        require_kind: Callable[[Path], os.stat_result],
+    ) -> tuple[Path, os.stat_result]:
+        """Resolve one read target before any content is touched."""
+
+        self._require_current_root()
+        try:
+            self._require_read_eligible(canonical)
+            if _is_reserved_logical_path(canonical):
+                raise AgentCodecError("checkout read target is protected")
+            target = self._confined_target(canonical)
+            self._require_not_native_protected(target)
+            self._require_safe_parent_chain(target.parent)
+            return target, require_kind(target)
+        except AgentCodecError as exception:
+            # A missing or replaced root is a checkout failure, never a missing target.
+            self._require_current_root()
+            raise CheckoutTargetUnavailableError(str(exception)) from exception
+
     def _require_read_eligible(self, logical_path: str) -> None:
         if not any(
             _within_prefix(logical_path, prefix) for prefix in self._registration.read_prefixes
@@ -513,7 +532,7 @@ class RegisteredDevelopmentCheckoutAdapter:
 
     def _require_not_native_protected(self, target: Path) -> None:
         normalized = _norm_native(str(target))
-        if any(normalized == protected for protected in self._protected_paths):
+        if normalized in self._protected_paths:
             raise AgentCodecError("checkout target is protected")
         for protected_root in self._protected_roots:
             try:
@@ -659,6 +678,8 @@ def _canonical_segment(value: str) -> str:
         or _PORTABLE_LOGICAL_SEGMENT.fullmatch(value) is None
         or value.endswith(".")
         or value in _RESERVED_COMPONENTS
+        # A file left by an interrupted patch is evidence for the operator, not project content.
+        or _PATCH_TEMP_NAME.fullmatch(value) is not None
     ):
         raise ValueError("logical path segment is not portable and policy-safe")
     stem = value.split(".", 1)[0]
@@ -693,6 +714,13 @@ def canonical_checkout_logical_path(value: str) -> str:
 
 def _within_prefix(logical_path: str, prefix: str) -> bool:
     return logical_path == prefix or logical_path.startswith(prefix + "/")
+
+
+def checkout_patch_temp_name(token: UUID) -> str:
+    """Name the one temporary file that a patch attempt may leave in the target folder."""
+    if not isinstance(token, UUID):
+        raise TypeError("patch temp token must be UUID")
+    return f".phoenix-patch-{token.hex}.tmp"
 
 
 def _is_reserved_logical_path(logical_path: str) -> bool:

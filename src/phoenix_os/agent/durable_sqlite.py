@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Never
 from uuid import UUID, uuid4
 
 from phoenix_os.agent.durable_codec import CanonicalCheckpointCodec
@@ -191,14 +191,6 @@ def _require_busy_timeout(value: int) -> None:
         raise TypeError("busy_timeout_ms must be an integer")
     if value < 0:
         raise ValueError("busy_timeout_ms cannot be negative")
-
-
-def _rollback(connection: Connection) -> None:
-    try:
-        if connection.in_transaction:
-            connection.execute("ROLLBACK")
-    except sqlite3.Error:
-        pass
 
 
 def _row_int(row: Row, key: str, *, positive: bool = False) -> int:
@@ -436,6 +428,8 @@ class _SQLiteDurableDatabase:
         self.connection: Connection | None = None
         self.initialized = False
         self.closed = False
+        self._quarantined = False
+        self._schema_cookie: int | None = None
         self.lock = asyncio.Lock()
         self._freshness = DurableStoreFreshnessSnapshot(
             category=DurableStoreFreshnessCategory.WITNESS_UNAVAILABLE,
@@ -455,16 +449,22 @@ class _SQLiteDurableDatabase:
             self.freshness_witness_path is not None and self._freshness.automatic_recovery_available
         )
 
-    def require_current_freshness(self) -> None:
+    def require_current_freshness(self, connection: Connection | None = None) -> None:
+        if connection is not None:
+            self._refresh_freshness(connection)
         if not self.automatic_recovery_available:
             raise AgentStateConflictError()
 
     def ensure_open(self) -> None:
         if self.closed:
             raise RuntimeError("durable SQLite storage is closed")
+        if self._quarantined:
+            raise AgentServiceUnavailableError()
 
     def writer_connection(self) -> Connection:
         self.ensure_open()
+        if self.connection is not None and self.connection.in_transaction:
+            self._quarantine(self.connection)
         if self.connection is None:
             connection = self._connect()
             try:
@@ -485,16 +485,66 @@ class _SQLiteDurableDatabase:
         async with self.lock:
             if self.closed:
                 return
-            self.closed = True
             connection = self.connection
-            self.connection = None
-            self.initialized = False
             if connection is not None:
                 connection.close()
+            self.connection = None
+            self.initialized = False
+            self.closed = True
+
+    def _quarantine(self, connection: Connection) -> Never:
+        self._quarantined = True
+        try:
+            connection.close()
+        except sqlite3.Error as exception:
+            raise AgentServiceUnavailableError() from exception
+        raise AgentServiceUnavailableError()
+
+    def _rollback(self, connection: Connection) -> None:
+        if self._quarantined:
+            return
+        try:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            if not connection.in_transaction:
+                return
+        except BaseException:
+            self._quarantine(connection)
+        self._quarantine(connection)
+
+    def _commit(self, connection: Connection) -> None:
+        try:
+            connection.execute("COMMIT")
+        except BaseException:
+            # A failed acknowledgement after a committed transaction is not
+            # a confirmed rollback. Stop this instance rather than retry.
+            if not connection.in_transaction:
+                self._quarantine(connection)
+            raise
+        if connection.in_transaction:
+            self._quarantine(connection)
 
     def _refresh_freshness(self, connection: Connection) -> None:
+        if connection.in_transaction:
+            self._refresh_freshness_locked(connection)
+            return
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            self._refresh_freshness_locked(connection)
+            self._commit(connection)
+        except BaseException:
+            self._rollback(connection)
+            raise
+
+    def _refresh_freshness_locked(self, connection: Connection) -> None:
         if self.freshness_witness_path is None:
             return
+
+        schema_cookie = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+        if schema_cookie != self._schema_cookie:
+            self._validate_schema(connection)
+            self._validate_structural_schema(connection)
+            self._schema_cookie = schema_cookie
 
         row = connection.execute(
             """
@@ -617,28 +667,19 @@ class _SQLiteDurableDatabase:
         epoch: UUID,
         generation: int,
     ) -> None:
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            cursor = connection.execute(
-                """
-                UPDATE durable_meta
-                SET freshness_witness_initialized = 1
-                WHERE singleton = 1
-                  AND store_epoch = ?
-                  AND store_generation = ?
-                  AND freshness_witness_initialized = 0
-                """,
-                (str(epoch), generation),
-            )
-            if cursor.rowcount not in {0, 1}:
-                raise AgentCodecError("durable SQLite freshness witness initialization conflicted")
-            connection.execute("COMMIT")
-        except sqlite3.Error:
-            _rollback(connection)
-            raise
-        except BaseException:
-            _rollback(connection)
-            raise
+        cursor = connection.execute(
+            """
+            UPDATE durable_meta
+            SET freshness_witness_initialized = 1
+            WHERE singleton = 1
+              AND store_epoch = ?
+              AND store_generation = ?
+              AND freshness_witness_initialized = 0
+            """,
+            (str(epoch), generation),
+        )
+        if cursor.rowcount not in {0, 1}:
+            raise AgentCodecError("durable SQLite freshness witness initialization conflicted")
 
     def publish_store_generation(self, generation: int) -> None:
         if self.freshness_witness_path is None:
@@ -655,38 +696,18 @@ class _SQLiteDurableDatabase:
         connection = self.connection
         if connection is None:
             raise RuntimeError("durable SQLite storage connection is not initialized")
-        row = connection.execute(
-            """
-            SELECT store_epoch, store_generation, freshness_witness_initialized
-            FROM durable_meta
-            WHERE singleton = 1
-            """
-        ).fetchone()
-        if row is None:
-            raise AgentCodecError("durable SQLite freshness metadata is missing")
-        epoch, persisted_generation, initialized = _store_freshness_meta(row)
-        if not initialized or persisted_generation != generation:
+        # Re-read committed generation under the SQLite writer lock. A later
+        # cooperating publisher must never be overwritten by an older snapshot.
+        self._refresh_freshness(connection)
+        observed = self._freshness
+        if observed.category is DurableStoreFreshnessCategory.WITNESS_UNAVAILABLE:
+            raise AgentServiceUnavailableError()
+        if (
+            not observed.automatic_recovery_available
+            or observed.store_generation is None
+            or observed.store_generation < generation
+        ):
             raise AgentStateConflictError()
-
-        try:
-            _write_store_witness(
-                self.freshness_witness_path,
-                epoch,
-                generation,
-            )
-        except OSError as exception:
-            self._freshness = DurableStoreFreshnessSnapshot(
-                category=DurableStoreFreshnessCategory.WITNESS_UNAVAILABLE,
-                store_generation=generation,
-                witness_generation=current.witness_generation,
-            )
-            raise AgentServiceUnavailableError() from exception
-
-        self._freshness = DurableStoreFreshnessSnapshot(
-            category=DurableStoreFreshnessCategory.CURRENT,
-            store_generation=generation,
-            witness_generation=generation,
-        )
 
     def _connect(self) -> Connection:
         try:
@@ -707,12 +728,28 @@ class _SQLiteDurableDatabase:
         try:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("BEGIN IMMEDIATE")
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version not in {0, 1, 2, 3, 4, 5, DURABLE_SQLITE_SCHEMA_VERSION}:
                 raise AgentCodecError("unsupported durable SQLite schema version")
 
-            connection.execute("BEGIN IMMEDIATE")
-            self._create_schema(connection)
+            inventory = {
+                str(row[0])
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+                if str(row[0]).startswith("durable_") or row[0] == "checkout_registrations"
+            }
+            if version == 0 and inventory:
+                raise AgentCodecError("unversioned durable SQLite inventory is not empty")
+            if version in {1, 2, 3, 4, 5}:
+                if not {"durable_meta", "durable_runs"} <= inventory:
+                    raise AgentCodecError("durable SQLite migration inventory is incomplete")
+                legacy = connection.execute(
+                    "SELECT schema_version FROM durable_meta WHERE singleton = 1"
+                ).fetchone()
+                if legacy is None or _row_int(legacy, "schema_version", positive=True) != version:
+                    raise AgentCodecError("durable SQLite migration metadata is incompatible")
+            if version != DURABLE_SQLITE_SCHEMA_VERSION:
+                self._create_schema(connection)
             if version in {0, 1, 2, 3}:
                 self._ensure_recovery_attempts_column(connection)
             if version in {0, 1, 2, 3, 4}:
@@ -826,15 +863,17 @@ class _SQLiteDurableDatabase:
             else:
                 _store_freshness_meta(meta)
 
-            connection.execute("COMMIT")
             self._validate_schema(connection)
+            self._validate_structural_schema(connection)
+            self._schema_cookie = int(connection.execute("PRAGMA schema_version").fetchone()[0])
+            self._commit(connection)
             if self.freshness_witness_path is not None:
                 self._refresh_freshness(connection)
         except AgentCodecError:
-            _rollback(connection)
+            self._rollback(connection)
             raise
         except sqlite3.Error as exception:
-            _rollback(connection)
+            self._rollback(connection)
             raise AgentServiceUnavailableError() from exception
 
     @staticmethod
@@ -1024,6 +1063,70 @@ class _SQLiteDurableDatabase:
             )
 
     @staticmethod
+    def _validate_structural_schema(connection: Connection) -> None:
+        reference = sqlite3.connect(":memory:")
+        reference.row_factory = sqlite3.Row
+        try:
+            _SQLiteDurableDatabase._create_schema(reference)
+            tables = reference.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            for table in tables:
+                name = str(table["name"])
+                expected = {
+                    row["name"]: row for row in reference.execute(f"PRAGMA table_info({name})")
+                }
+                actual = {
+                    row["name"]: row for row in connection.execute(f"PRAGMA table_info({name})")
+                }
+                if expected.keys() != actual.keys():
+                    raise AgentCodecError("durable SQLite table inventory is incompatible")
+                for column, row in expected.items():
+                    found = actual[column]
+                    if (
+                        row["type"].upper() != found["type"].upper()
+                        or row["pk"] != found["pk"]
+                        or (
+                            row["notnull"] != found["notnull"]
+                            and (name, column) != ("durable_meta", "store_epoch")
+                        )
+                    ):
+                        raise AgentCodecError("durable SQLite column constraints are incompatible")
+                expected_fk = {
+                    tuple(row) for row in reference.execute(f"PRAGMA foreign_key_list({name})")
+                }
+                actual_fk = {
+                    tuple(row) for row in connection.execute(f"PRAGMA foreign_key_list({name})")
+                }
+                if expected_fk != actual_fk:
+                    raise AgentCodecError("durable SQLite foreign keys are incompatible")
+
+                def index_signature(db: Connection, index: sqlite3.Row) -> tuple[object, ...]:
+                    index_name = str(index["name"]).replace('"', '""')
+                    return (
+                        index["origin"],
+                        index["unique"],
+                        index["partial"],
+                        tuple(
+                            (row["seqno"], row["name"], row["desc"], row["coll"])
+                            for row in db.execute(f'PRAGMA index_xinfo("{index_name}")')
+                            if row["key"]
+                        ),
+                    )
+
+                actual_indexes = list(connection.execute(f"PRAGMA index_list({name})"))
+                for index in reference.execute(f"PRAGMA index_list({name})"):
+                    signature = index_signature(reference, index)
+                    if not any(
+                        index_signature(connection, found) == signature
+                        and (index["origin"] != "c" or found["name"] == index["name"])
+                        for found in actual_indexes
+                    ):
+                        raise AgentCodecError("durable SQLite index constraints are incompatible")
+        finally:
+            reference.close()
+
+    @staticmethod
     def _validate_schema(connection: Connection) -> None:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if version != DURABLE_SQLITE_SCHEMA_VERSION:
@@ -1079,6 +1182,7 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
         busy_timeout_ms: int = DEFAULT_DURABLE_SQLITE_BUSY_TIMEOUT_MS,
         create_parent: bool = True,
         fault_injector: ReliabilityFaultInjector | None = None,
+        freshness_witness_path: str | Path | None = None,
     ) -> None:
         selected_limits = DurableRunLimits() if limits is None else limits
         if not isinstance(selected_limits, DurableRunLimits):
@@ -1090,16 +1194,30 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             raise TypeError("fault_injector must implement ReliabilityFaultInjector")
         self._limits = selected_limits
         self._fault_injector = selected_fault_injector
+        database_path = Path(path).expanduser()
+        selected_witness_path = (
+            database_path.with_name(f"{database_path.name}.freshness")
+            if freshness_witness_path is None
+            else Path(freshness_witness_path).expanduser()
+        )
         self._database = _SQLiteDurableDatabase(
             path,
             busy_timeout_ms=busy_timeout_ms,
             create_parent=create_parent,
+            freshness_witness_path=selected_witness_path,
         )
         self._closed = False
 
     @property
     def path(self) -> Path:
         return self._database.path
+
+    @property
+    def freshness_witness_path(self) -> Path:
+        witness = self._database.freshness_witness_path
+        if witness is None:
+            raise RuntimeError("durable SQLite freshness witness is not configured")
+        return witness
 
     @property
     def limits(self) -> DurableRunLimits:
@@ -1126,6 +1244,12 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             connection = self._database.writer_connection()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database._refresh_freshness(connection)
+                if (
+                    self._database.freshness.category
+                    is DurableStoreFreshnessCategory.STORE_IDENTITY_MISMATCH
+                ):
+                    raise AgentStateConflictError()
                 row = connection.execute(
                     f"SELECT {_LEASE_COLUMNS} FROM durable_leases WHERE run_id = ?",
                     (str(run_id),),
@@ -1175,17 +1299,17 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
                         lease.expires_at.isoformat(),
                     ),
                 )
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 self._fault_injector.inject(ReliabilityFaultPoint.LEASE_AFTER_ACQUIRE)
                 return lease
             except sqlite3.IntegrityError as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentStateConflictError() from exception
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def get_current(
@@ -1237,6 +1361,7 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             connection = self._database.writer_connection()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
                 current = _require_current_lease(connection, lease, now=now)
                 renewed = DurableLease(
                     run_id=current.run_id,
@@ -1262,14 +1387,14 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
                 )
                 if cursor.rowcount != 1:
                     raise AgentStateConflictError()
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 self._fault_injector.inject(ReliabilityFaultPoint.LEASE_AFTER_RENEW)
                 return renewed
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def require_current(
@@ -1286,9 +1411,17 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             self._ensure_open()
             connection = self._database.writer_connection()
             try:
-                return _require_current_lease(connection, lease, now=now)
+                connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
+                current = _require_current_lease(connection, lease, now=now)
+                self._database._commit(connection)
+                return current
             except sqlite3.Error as exception:
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
+            except BaseException:
+                self._database._rollback(connection)
+                raise
 
     @asynccontextmanager
     async def guard_current(
@@ -1306,14 +1439,15 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             connection = self._database.writer_connection()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
                 current = _require_current_lease(connection, lease, now=now)
                 yield current
-                connection.execute("COMMIT")
+                self._database._commit(connection)
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def release(
@@ -1331,6 +1465,12 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
             connection = self._database.writer_connection()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database._refresh_freshness(connection)
+                if (
+                    self._database.freshness.category
+                    is DurableStoreFreshnessCategory.STORE_IDENTITY_MISMATCH
+                ):
+                    raise AgentStateConflictError()
                 current = _require_current_lease(connection, lease, now=now)
                 cursor = connection.execute(
                     """
@@ -1346,17 +1486,15 @@ class SQLiteDurableLeaseManager(DurableLeaseManager):
                 )
                 if cursor.rowcount != 1:
                     raise AgentStateConflictError()
-                connection.execute("COMMIT")
+                self._database._commit(connection)
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
         await self._database.close()
 
@@ -1416,6 +1554,7 @@ class SQLiteDurableRunStore(DurableRunStore):
                 limits=selected_limits,
                 busy_timeout_ms=busy_timeout_ms,
                 create_parent=False,
+                freshness_witness_path=self._database.freshness_witness_path,
             )
             self._owns_lease_manager = True
         else:
@@ -1423,6 +1562,8 @@ class SQLiteDurableRunStore(DurableRunStore):
                 raise TypeError("lease_manager must be SQLiteDurableLeaseManager")
             if lease_manager.path != self._database.path:
                 raise ValueError("lease_manager must use the same SQLite durable path")
+            if lease_manager.freshness_witness_path != self._database.freshness_witness_path:
+                raise ValueError("lease_manager must use the same freshness witness path")
             if lease_manager.limits != selected_limits:
                 raise ValueError("lease_manager limits must match store limits")
             self._lease_manager = lease_manager
@@ -1483,9 +1624,10 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
+
                 row = connection.execute(
                     """
                     SELECT workspace_id, generation, registration_digest
@@ -1564,18 +1706,18 @@ class SQLiteDurableRunStore(DurableRunStore):
                             now=now,
                         )
 
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 if freshness_generation is not None:
                     self._database.publish_store_generation(freshness_generation)
                 return identity
             except sqlite3.IntegrityError as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentStateConflictError() from exception
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def create(self, checkpoint: CheckpointEnvelope) -> None:
@@ -1617,9 +1759,10 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
+
                 freshness_generation: int | None = None
                 existing = connection.execute(
                     "SELECT 1 FROM durable_runs WHERE run_id = ?",
@@ -1652,17 +1795,17 @@ class SQLiteDurableRunStore(DurableRunStore):
                         connection,
                         now=decoded.created_at,
                     )
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 if freshness_generation is not None:
                     self._database.publish_store_generation(freshness_generation)
             except sqlite3.IntegrityError as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentStateConflictError() from exception
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def get_current(
@@ -1679,16 +1822,16 @@ class SQLiteDurableRunStore(DurableRunStore):
                 connection.execute("BEGIN")
                 run_row = self._run_row(connection, run_id)
                 if run_row is None:
-                    connection.execute("COMMIT")
+                    self._database._commit(connection)
                     return None
                 checkpoint = self._current_checkpoint(connection, run_row)
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return checkpoint
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def list_history(
@@ -1708,7 +1851,7 @@ class SQLiteDurableRunStore(DurableRunStore):
                 connection.execute("BEGIN")
                 run_row = self._run_row(connection, run_id)
                 if run_row is None:
-                    connection.execute("COMMIT")
+                    self._database._commit(connection)
                     return ()
                 current_sequence = _row_int(run_row, "current_sequence", positive=True)
                 rows = connection.execute(
@@ -1732,13 +1875,13 @@ class SQLiteDurableRunStore(DurableRunStore):
                 )
                 if checkpoints:
                     self._validate_run_row(run_row, checkpoints[-1])
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return checkpoints
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def list_recovery_candidates(
@@ -1796,13 +1939,13 @@ class SQLiteDurableRunStore(DurableRunStore):
                     if checkpoint.status.terminal:
                         raise AgentCodecError("persisted durable recovery index is inconsistent")
                     candidates.append(run_id)
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return tuple(candidates)
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def get_recovery_attempt_count(
@@ -1825,13 +1968,13 @@ class SQLiteDurableRunStore(DurableRunStore):
                 attempts = _row_int(run_row, "recovery_attempts")
                 if attempts < 0 or attempts > MAX_RECOVERY_ATTEMPTS:
                     raise AgentCodecError("persisted recovery attempt count is invalid")
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return attempts
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def claim_recovery_attempt(
@@ -1856,9 +1999,10 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
+
                 _require_current_lease(connection, lease, now=now)
                 run_row = self._run_row(connection, run_id)
                 if run_row is None:
@@ -1885,13 +2029,13 @@ class SQLiteDurableRunStore(DurableRunStore):
                 )
                 if cursor.rowcount != 1:
                     raise AgentStateConflictError()
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return attempts + 1
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def append(
@@ -1960,9 +2104,10 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
+
                 freshness_generation: int | None = None
                 _require_current_lease(connection, lease, now=now)
                 run_row = self._run_row(connection, decoded.durable_run_id)
@@ -2017,18 +2162,18 @@ class SQLiteDurableRunStore(DurableRunStore):
                         connection,
                         now=decoded.created_at,
                     )
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 if freshness_generation is not None:
                     self._database.publish_store_generation(freshness_generation)
                 return decoded
             except sqlite3.IntegrityError as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentStateConflictError() from exception
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def get_protected_payload(
@@ -2079,13 +2224,13 @@ class SQLiteDurableRunStore(DurableRunStore):
                 if row is None:
                     raise AgentCodecError("persisted protected payload is missing")
                 protected = self._decode_protected_payload_row(row, decoded)
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return protected
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def get_tombstone(
@@ -2118,13 +2263,13 @@ class SQLiteDurableRunStore(DurableRunStore):
 
                 tombstone = None if row is None else _tombstone_from_row(row)
 
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return tombstone
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def tombstone_terminal_run(
@@ -2157,10 +2302,9 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
-
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
 
                 _require_current_lease(
                     connection,
@@ -2184,7 +2328,7 @@ class SQLiteDurableRunStore(DurableRunStore):
 
                 if tombstone_row is not None:
                     tombstone = _tombstone_from_row(tombstone_row)
-                    connection.execute("COMMIT")
+                    self._database._commit(connection)
                     return tombstone
 
                 if run_row is None:
@@ -2257,20 +2401,20 @@ class SQLiteDurableRunStore(DurableRunStore):
                     connection,
                     now=now,
                 )
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 self._database.publish_store_generation(freshness_generation)
                 return tombstone
 
             except sqlite3.IntegrityError as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentStateConflictError() from exception
 
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
 
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     @staticmethod
@@ -2452,15 +2596,15 @@ class SQLiteDurableRunStore(DurableRunStore):
                     if len(candidates) >= limit:
                         break
 
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return tuple(candidates)
 
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
 
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def delete_expired_protected_payloads(
@@ -2493,10 +2637,9 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
-
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
 
                 _require_current_lease(
                     connection,
@@ -2541,15 +2684,15 @@ class SQLiteDurableRunStore(DurableRunStore):
 
                 removed = cursor.rowcount > 0
 
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return removed
 
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
 
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def purge_expired_tombstone(
@@ -2578,10 +2721,9 @@ class SQLiteDurableRunStore(DurableRunStore):
         async with self._database.lock:
             self._ensure_open()
             connection = self._database.writer_connection()
-            self._database.require_current_freshness()
-
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                self._database.require_current_freshness(connection)
 
                 _require_current_lease(
                     connection,
@@ -2607,7 +2749,7 @@ class SQLiteDurableRunStore(DurableRunStore):
                     raise AgentCodecError("durable run exists alongside its tombstone")
 
                 if row is None:
-                    connection.execute("COMMIT")
+                    self._database._commit(connection)
                     return False
 
                 tombstone = _tombstone_from_row(row)
@@ -2629,20 +2771,18 @@ class SQLiteDurableRunStore(DurableRunStore):
                 if cursor.rowcount != 1:
                     raise AgentStateConflictError()
 
-                connection.execute("COMMIT")
+                self._database._commit(connection)
                 return True
 
             except sqlite3.Error as exception:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise AgentServiceUnavailableError() from exception
 
             except BaseException:
-                _rollback(connection)
+                self._database._rollback(connection)
                 raise
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
         await self._database.close()
         if self._owns_lease_manager:

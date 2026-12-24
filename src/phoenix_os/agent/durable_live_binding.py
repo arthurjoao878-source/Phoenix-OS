@@ -41,6 +41,23 @@ def _require_timezone_aware(value: datetime, *, label: str) -> None:
         raise ValueError(f"{label} must be timezone-aware")
 
 
+async def _require_lease_for_next_operation(
+    lease_manager: DurableLeaseManager,
+    lease: DurableLease,
+    *,
+    now: datetime,
+) -> DurableLease:
+    """Return the current lease, renewed once a third of it is spent.
+
+    Calls shorter than one renewal interval never renew by themselves, so a run of many
+    quick steps would otherwise outlive its lease. Renewal keeps the fenced identity.
+    """
+    current = await lease_manager.require_current(lease, now=now)
+    if (now - current.acquired_at) * 3 < current.expires_at - current.acquired_at:
+        return current
+    return await lease_manager.renew(current, now=now)
+
+
 class StoreBackedDurableModelTurnBindingProvider:
     """Bind a live AgentStepId through one confirmed durable safe boundary."""
 
@@ -93,7 +110,8 @@ class StoreBackedDurableModelTurnBindingProvider:
         # Reject inference substitution before any durable mutation.
         validate_agent_model_turn_inference_binding(turn, inference_request)
 
-        lease = await self._lease_manager.require_current(
+        lease = await _require_lease_for_next_operation(
+            self._lease_manager,
             self._lease,
             now=now,
         )
@@ -302,7 +320,11 @@ class StoreBackedDurableToolInvocationBindingProvider:
             raise TypeError("descriptor must be ToolDescriptor")
         _require_timezone_aware(now, label="now")
 
-        lease = await self._lease_manager.require_current(self._lease, now=now)
+        lease = await _require_lease_for_next_operation(
+            self._lease_manager,
+            self._lease,
+            now=now,
+        )
         self._lease = lease
         current = await self._store.get_current(lease.run_id)
         if current is None:
