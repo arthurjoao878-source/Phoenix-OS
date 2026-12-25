@@ -1,4 +1,4 @@
-"""Authenticated local classification of one interrupted model attempt.
+"""Authenticated local classification of one interrupted model call or program launch.
 
 This is not a reconciliation decision and never authorizes external work.
 """
@@ -18,6 +18,7 @@ from phoenix_os.agent.durable_contracts import (
     DurableRunStatus,
     ExecutionAttemptKind,
     ExecutionAttemptStatus,
+    IndeterminateReason,
     RecoveryDisposition,
 )
 from phoenix_os.agent.durable_recovery import DurableSameLeaseIndeterminateRecoveryCoordinator
@@ -27,6 +28,7 @@ from phoenix_os.control_plane.task_runtime_bridge import TaskExecutionAuthority
 from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
 )
+from phoenix_os.host_automation.launch_record import unconfirmed_launch
 from phoenix_os.integrated_agent.durable_projection import decode_integrated_durable_projection
 from phoenix_os.integrated_agent.durable_run import integrated_durable_run_id
 from phoenix_os.policy import (
@@ -48,7 +50,7 @@ async def mark_interrupted_model(
     lease_owner_id: str,
     clock: Callable[[], datetime],
 ) -> CheckpointEnvelope:
-    """Mark an exact STARTED model attempt unknown; never resume or reconcile it."""
+    """Mark an exact STARTED model call or launch unknown; never resume, repeat, or reconcile it."""
     if type(expected_version) is not int or not 1 <= expected_version <= 2**63 - 1:
         raise AgentStateConflictError()
     context = authority.context
@@ -87,13 +89,15 @@ async def mark_interrupted_model(
             or projection.execution_profile_generation != owner.profile.generation
             or not owner.profile.enabled
             or attempt is None
-            or attempt.kind is not ExecutionAttemptKind.MODEL_TURN
             or attempt.status is not ExecutionAttemptStatus.STARTED
         ):
             raise AgentStateConflictError()
+        launch = attempt.kind is ExecutionAttemptKind.TOOL_INVOCATION
+        if launch and unconfirmed_launch(current) is None:
+            raise AgentStateConflictError()  # Other tools have their own reviewed recovery.
         resource = durable_reconciliation_resource(durable_id, attempt.attempt_id)
         attributes = {
-            "operation": "mark_indeterminate_model",
+            "operation": "mark_indeterminate_tool" if launch else "mark_indeterminate_model",
             "run_id": str(durable_id),
             "attempt_id": str(attempt.attempt_id),
             "expected_version": str(expected_version),
@@ -116,7 +120,7 @@ async def mark_interrupted_model(
                 authenticated=True,
                 attribute_equals=attributes,
                 priority=-1000,
-                reason="exact interrupted-model classification",
+                reason="exact interrupted-attempt classification",
             )
         )
         try:
@@ -139,13 +143,27 @@ async def mark_interrupted_model(
             if not isinstance(recovery, DurableSameLeaseIndeterminateRecoveryCoordinator):
                 raise AgentStateConflictError()
             assessment = await recovery.persist_indeterminate_candidate_with_lease(
-                durable_id, lease=lease, now=clock(), clock=clock
+                durable_id,
+                lease=lease,
+                now=clock(),
+                clock=clock,
+                reason=(
+                    IndeterminateReason.TOOL_STATUS_UNKNOWN
+                    if launch
+                    else IndeterminateReason.PROVIDER_STATUS_UNKNOWN
+                ),
+                kind=attempt.kind,
             )
             result = await stack.store.get_current(durable_id)
             if (
                 result is None
                 or result.previous_digest != current.digest
-                or result.status is not DurableRunStatus.INDETERMINATE_MODEL
+                or result.status
+                is not (
+                    DurableRunStatus.INDETERMINATE_TOOL
+                    if launch
+                    else DurableRunStatus.INDETERMINATE_MODEL
+                )
                 or assessment.disposition is not RecoveryDisposition.PAUSE_OPERATOR
             ):
                 raise AgentStateConflictError()

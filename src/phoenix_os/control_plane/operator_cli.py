@@ -1,4 +1,4 @@
-"""RFC-0039 operator-facing config and doctor commands."""
+"""RFC-0039 and RFC-0040 operator-facing config and doctor commands."""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Any, TypedDict
 
+from phoenix_os.control_plane.application_readiness import (
+    configured_digests,
+    digest_entry,
+    host_checks,
+)
 from phoenix_os.control_plane.operator_configuration import (
     OperatorConfiguration,
     OperatorConfigurationAbsentError,
@@ -19,9 +24,14 @@ from phoenix_os.control_plane.operator_configuration import (
     load_operator_configuration,
     project_operator_configuration,
 )
+from phoenix_os.control_plane.task_readiness import (
+    TaskConfigurationProblem,
+    task_configuration_problem,
+)
 from phoenix_os.control_plane.workspace_path_spelling import (
     differently_spelled_workspace_paths,
 )
+from phoenix_os.inference.errors import InferenceError
 from phoenix_os.inference.ollama import (
     OllamaModelAvailability,
     OllamaModelDiagnostic,
@@ -39,6 +49,9 @@ _DOCTOR_FAILURE_STATUSES = frozenset(
         "timeout",
         "revision_mismatch",
         "unknown",
+        "ungoverned",
+        "unpinned",
+        "unsupported",
     }
 )
 
@@ -55,21 +68,19 @@ def add_operator_commands(commands: Any) -> None:
         ("init", "create a minimal configuration scaffold"),
         ("validate", "validate and compile operator configuration"),
         ("show", "show the normalized redacted configuration"),
+        ("digests", "show the digests of the configured models, executor, and applications"),
     ):
         command = config_commands.add_parser(name, help=help_text)
         command.add_argument("--config", required=True, help="explicit TOML configuration path")
 
-    operator = commands.add_parser("operator", help="manage local operator bootstrap")
+    operator = commands.add_parser("operator", help="manage the local task operator")
     operator_commands = operator.add_subparsers(dest="operator_command", required=True)
-    bootstrap = operator_commands.add_parser(
-        "bootstrap",
-        help="bootstrap the first local task operator",
-    )
-    bootstrap.add_argument(
-        "--config",
-        required=True,
-        help="explicit TOML configuration path",
-    )
+    for name, help_text in (
+        ("bootstrap", "bootstrap the first local task operator"),
+        ("permissions", "add the task permissions that the configuration needs"),
+    ):
+        command = operator_commands.add_parser(name, help=help_text)
+        command.add_argument("--config", required=True, help="explicit TOML configuration path")
     doctor = commands.add_parser("doctor", help="run bounded read-only diagnostics")
     doctor.add_argument("--config", required=True, help="explicit TOML configuration path")
 
@@ -82,9 +93,11 @@ def run_operator_command(arguments: argparse.Namespace) -> int:
     if arguments.command == "config":
         return _run_config(arguments)
     if arguments.command == "operator":
-        from phoenix_os.control_plane.operator_bootstrap import run_operator_bootstrap
+        from phoenix_os.control_plane import operator_bootstrap
 
-        return run_operator_bootstrap(Path(arguments.config))
+        if arguments.operator_command == "permissions":
+            return operator_bootstrap.run_operator_permissions(Path(arguments.config))
+        return operator_bootstrap.run_operator_bootstrap(Path(arguments.config))
     if arguments.command == "doctor":
         return _run_doctor(Path(arguments.config))
     if arguments.command == "task":
@@ -115,14 +128,22 @@ def _run_config(arguments: argparse.Namespace) -> int:
                 )
             )
             return 0
+        if arguments.config_command == "digests":
+            digests = {
+                **asyncio.run(_model_digests(configuration)),
+                **configured_digests(configuration),
+            }
+            print(json.dumps(digests, ensure_ascii=False, indent=2, sort_keys=True))
+            entries = [entry for group in digests.values() for entry in group.values()]
+            return 0 if all("sha256" in entry for entry in entries) else 5
     except FileExistsError:
         print("phoenix: configuration destination already exists", file=sys.stderr)
         return 3
     except OperatorConfigurationAbsentError:
         print("phoenix: configuration absent", file=sys.stderr)
         return 3
-    except OperatorConfigurationError:
-        print("phoenix: configuration invalid", file=sys.stderr)
+    except OperatorConfigurationError as exception:
+        print(f"phoenix: configuration invalid: {exception}", file=sys.stderr)
         return 3
     raise RuntimeError("unreachable config command")
 
@@ -151,11 +172,12 @@ def doctor_document(path: Path) -> _DoctorDocument:
         )
         checks.extend(_inactive_boundary_checks())
         return {"schema_version": 1, "checks": checks}
-    except OperatorConfigurationError:
+    except OperatorConfigurationError as exception:
         checks.append(
             {
                 "category": "configuration",
                 "status": "invalid",
+                "reason": str(exception),
                 "operator_action": "correct_selected_config",
             }
         )
@@ -164,14 +186,36 @@ def doctor_document(path: Path) -> _DoctorDocument:
 
     checks.append({"category": "configuration", "status": "ready"})
     checks.extend(_workspace_checks(configuration))
-    checks.extend(
-        {"category": "profile", "id": profile.profile_name, "status": "ready"}
-        for profile in configuration.profiles
-    )
+    checks.extend(_profile_checks(configuration))
     if configuration.inference is not None:
         checks.extend(asyncio.run(_ollama_checks(configuration)))
-    checks.extend(_inactive_boundary_checks())
+    checks.extend(_inactive_boundary_checks(host_checks(configuration)))
     return {"schema_version": 1, "checks": checks}
+
+
+async def _model_digests(
+    configuration: OperatorConfiguration,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Read from the local provider the digest of each configured model that is installed."""
+
+    entries: dict[str, dict[str, str]] = {}
+    if configuration.inference is not None:
+        provider = OllamaModelProvider(
+            configuration.inference.providers[0],
+            tuple(model.binding for model in configuration.models),
+        )
+        for model in configuration.models:
+            try:
+                digest = await provider.installed_digest(model.descriptor.model_id)
+            except InferenceError:
+                entries[model.model_name] = {"status": "unreachable"}
+                continue
+            entries[model.model_name] = (
+                {"status": "unavailable"}
+                if digest is None
+                else digest_entry(model.expected_digest, digest)
+            )
+    return {"models": entries}
 
 
 async def _ollama_checks(configuration: OperatorConfiguration) -> list[dict[str, str]]:
@@ -269,6 +313,25 @@ def _invalid_provider_checks(
     ]
 
 
+def _profile_checks(configuration: OperatorConfiguration) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    for profile in configuration.profiles:
+        check = {"category": "profile", "id": profile.profile_name, "status": "ready"}
+        problem = task_configuration_problem(configuration, profile)
+        if problem is TaskConfigurationProblem.NO_DURABLE_STATE:
+            # Nothing is wrong with the profile: this configuration does not run tasks at all.
+            check = {"category": "task", "id": profile.profile_name}
+            checks.append({"category": "profile", "id": profile.profile_name, "status": "ready"})
+        if problem is not None:
+            check |= {
+                "status": problem.status,
+                "reason": problem.sentence,
+                "operator_action": problem.operator_action,
+            }
+        checks.append(check)
+    return checks
+
+
 def _workspace_checks(configuration: OperatorConfiguration) -> list[dict[str, str]]:
     checks: list[dict[str, str]] = []
     for workspace in configuration.workspaces:
@@ -326,10 +389,12 @@ def _is_reparse_point(information: object) -> bool:
     return bool(flag and attributes & flag)
 
 
-def _inactive_boundary_checks() -> list[dict[str, str]]:
+def _inactive_boundary_checks(
+    host: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
     return [
         {"category": "memory", "status": "disabled"},
         {"category": "network", "status": "disabled"},
         {"category": "browser", "status": "unconfigured"},
-        {"category": "host", "status": "unconfigured"},
+        *([{"category": "host", "status": "unconfigured"}] if host is None else host),
     ]

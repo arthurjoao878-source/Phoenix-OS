@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 from phoenix_os.agent.checkout_workspace import checkout_logical_path_from_resource
@@ -15,18 +14,13 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_v0391_package_and_docs_contract() -> None:
-    project = tomllib.loads(_read(_ROOT / "pyproject.toml"))["project"]
-    assert project["version"] == "0.39.1"
-    assert project["dependencies"] == []
-
+def test_v0391_preserves_release_history_and_docs_contract() -> None:
     readme = _read(_ROOT / "README.md")
-    assert "Version `0.39.1` implements thirty-nine accepted specifications" in readme
     assert "[Phoenix OS 0.39.1](docs/releases/v0.39.1.md)" in readme
     assert f"docs/migrations/{_MIGRATION.name}" in readme
 
-    changelog = _read(_ROOT / "CHANGELOG.md").split("\n## [", 2)[1]
-    assert changelog.startswith("0.39.1] - 2026-12-24\n")
+    changelog = _read(_ROOT / "CHANGELOG.md").split("\n## [0.39.1] - 2026-12-24\n", 1)[1]
+    changelog = changelog.split("\n## [", 1)[0]
     assert "may be written in any order" in changelog
     assert "must match the stored name exactly" in changelog
 

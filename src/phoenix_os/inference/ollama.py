@@ -849,6 +849,16 @@ class OllamaModelProvider:
             cause=cause,
         )
 
+    async def installed_digest(self, model_id: ModelId) -> str | None:
+        """Return the digest that the provider reports for one configured model, if installed."""
+
+        if not isinstance(model_id, ModelId):
+            raise TypeError("model_id must be ModelId")
+        binding = self._bindings.get(model_id)
+        if binding is None:
+            raise ModelProviderExecutionError()
+        return await self._installed_digest(binding)
+
     def _binding_for_request(self, request: InferenceRequest) -> OllamaModelBinding:
         if not isinstance(request, InferenceRequest):
             raise TypeError("request must be InferenceRequest")
@@ -861,10 +871,7 @@ class OllamaModelProvider:
             raise InferenceLimitExceededError()
         return binding
 
-    async def _diagnose_binding(
-        self,
-        binding: OllamaModelBinding,
-    ) -> OllamaModelAvailability:
+    async def _installed_digest(self, binding: OllamaModelBinding) -> str | None:
         body = await self._transport.request("GET", OLLAMA_TAGS_TARGET)
         document = _decode_json(body)
         models = _decode_tag_models(document)
@@ -875,10 +882,18 @@ class OllamaModelProvider:
             or item[1] == binding.descriptor.provider_model_name
         ]
         if not matches:
-            return OllamaModelAvailability.UNAVAILABLE
+            return None
         if len(matches) != 1:
             raise InferenceMalformedOutputError()
-        _name, _model, digest = matches[0]
+        return matches[0][2]
+
+    async def _diagnose_binding(
+        self,
+        binding: OllamaModelBinding,
+    ) -> OllamaModelAvailability:
+        digest = await self._installed_digest(binding)
+        if digest is None:
+            return OllamaModelAvailability.UNAVAILABLE
         expected = binding.expected_digest
         if expected is not None and digest != expected:
             return OllamaModelAvailability.REVISION_MISMATCH

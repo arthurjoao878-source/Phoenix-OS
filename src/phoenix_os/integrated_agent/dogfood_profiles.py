@@ -19,6 +19,7 @@ from phoenix_os.authority.catalog import (
     NETWORK_HTTP_REQUEST_ACTION,
 )
 from phoenix_os.host_automation.authorization import (
+    HOST_APPLICATION_LAUNCH_ACTION,
     HOST_PROCESS_LIST_ACTION,
     HOST_WINDOW_LIST_ACTION,
 )
@@ -73,7 +74,8 @@ _ALLOWED_ACTIONS: Mapping[
                         WORKSPACE_READ_ACTION,
                         str(CHECKOUT_PATCH_TOOL_ID),
                     }
-                )
+                ),
+                IntegratedDownstreamBoundary.HOST: frozenset({HOST_APPLICATION_LAUNCH_ACTION}),
             }
         ),
         DogfoodTaskClass.RESEARCH: MappingProxyType(
@@ -104,6 +106,12 @@ _ALLOWED_ACTIONS: Mapping[
         ),
     }
 )
+
+# A development profile may also open configured programs. RFC-0040 keeps it to that one action.
+_OPTIONAL_BOUNDARIES: Mapping[
+    DogfoodTaskClass,
+    frozenset[IntegratedDownstreamBoundary],
+] = MappingProxyType({DogfoodTaskClass.DEVELOPMENT: frozenset({IntegratedDownstreamBoundary.HOST})})
 
 _FORBIDDEN_TOOL_NAMESPACES = (
     "git.commit",
@@ -220,14 +228,17 @@ def _validate_profile(
         raise ValueError("dogfood profile requires bounded downstream tools")
 
     capability_boundaries = frozenset(binding.boundary for binding in profile.capability_bindings)
-    expected_boundaries = _REQUIRED_BOUNDARIES[task_class]
-    if capability_boundaries != expected_boundaries:
+    # An optional boundary counts only when a tool uses it.
+    optional_boundaries = _OPTIONAL_BOUNDARIES.get(task_class, frozenset()) & {
+        binding.boundary for binding in bridges
+    }
+    if capability_boundaries - optional_boundaries != _REQUIRED_BOUNDARIES[task_class]:
         raise ValueError("dogfood profile capability boundaries do not match its task class")
 
     allowed_by_boundary = _ALLOWED_ACTIONS[task_class]
 
     observed_actions: dict[IntegratedDownstreamBoundary, list[str]] = {
-        boundary: [] for boundary in expected_boundaries
+        boundary: [] for boundary in capability_boundaries
     }
     for binding in bridges:
         if _forbidden_tool_id(binding.tool_id):
@@ -245,6 +256,8 @@ def _validate_profile(
         observed_actions[binding.boundary].append(binding.action_family)
 
     for boundary, allowed_actions in allowed_by_boundary.items():
+        if boundary not in capability_boundaries:
+            continue
         observed = observed_actions.get(boundary, [])
         observed_set = frozenset(observed)
         if (

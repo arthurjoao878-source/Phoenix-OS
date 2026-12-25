@@ -35,6 +35,7 @@ from phoenix_os.control_plane.operator_configuration import (
     OperatorWorkspaceConfiguration,
     load_operator_configuration,
 )
+from phoenix_os.control_plane.task_readiness import TaskConfigurationProblemError
 from phoenix_os.control_plane.task_resume_context_resupply import (
     MAX_TASK_RESUME_CONTEXT_DOCUMENT_BYTES,
     TaskResumeContextCodecError,
@@ -45,10 +46,12 @@ from phoenix_os.control_plane.task_resume_refusal import TaskResumeRefusedError
 from phoenix_os.control_plane.task_runtime_bridge import (
     TaskRuntimeBridgeValidationError,
     TaskStatusSummary,
+    task_status_document,
 )
 from phoenix_os.control_plane.workspace_path_spelling import (
     differently_spelled_workspace_paths,
 )
+from phoenix_os.host_automation.executor_session import ExecutorNotEndedError
 
 MAX_TASK_INPUT_BYTES = 65_536
 MAX_TASK_RUN_ID_LENGTH = 128
@@ -114,6 +117,15 @@ class InterruptedTaskRecoveryBridge(Protocol):
     def recover(
         self, *, configuration: OperatorConfiguration, run_id: str, expected_version: int
     ) -> TaskRunSummary: ...
+
+
+@runtime_checkable
+class TaskReadinessBridge(Protocol):
+    """Bridge that can refuse a configuration before anything is typed."""
+
+    def require_ready(
+        self, *, configuration: OperatorConfiguration, profile: OperatorProfileConfiguration
+    ) -> None: ...
 
 
 @runtime_checkable
@@ -215,7 +227,8 @@ def add_task_commands(commands: Any) -> None:
     cancel.add_argument("--config", required=True, help="explicit TOML configuration path")
 
     recover = task_commands.add_parser(
-        "recover", help="mark interrupted model outcome unknown; never resume"
+        "recover",
+        help="mark an interrupted model call or program launch unknown; never resume",
     )
     recover.add_argument("run_id")
     recover.add_argument("--expected-version", required=True, type=int)
@@ -251,9 +264,11 @@ def run_task_command(arguments: argparse.Namespace) -> int:
                     for prefix in workspace.read_prefixes
                 ):
                     raise TaskCliError()
+            bridge = _task_runtime_bridge()
+            if isinstance(bridge, TaskReadinessBridge):
+                bridge.require_ready(configuration=configuration, profile=profile)
             _warn_differently_spelled_paths(workspace)
             task_text = _read_task_input()
-            bridge = _task_runtime_bridge()
             if require_read is None:
                 summary = bridge.run(
                     configuration=configuration,
@@ -330,11 +345,14 @@ def run_task_command(arguments: argparse.Namespace) -> int:
     except TaskRuntimeUnavailableError:
         print("phoenix: task runtime unavailable", file=sys.stderr)
         return 6
+    except TaskConfigurationProblemError as exception:
+        print(f"phoenix: configuration not ready: {exception}", file=sys.stderr)
+        return 3
     except OperatorConfigurationAbsentError:
         print("phoenix: configuration absent", file=sys.stderr)
         return 3
-    except OperatorConfigurationError:
-        print("phoenix: configuration invalid", file=sys.stderr)
+    except OperatorConfigurationError as exception:
+        print(f"phoenix: configuration invalid: {exception}", file=sys.stderr)
         return 3
     except (
         KeyError,
@@ -364,6 +382,12 @@ def run_task_command(arguments: argparse.Namespace) -> int:
     except AgentError:
         print("phoenix: task operation rejected", file=sys.stderr)
         return 4
+    except ExecutorNotEndedError:
+        print(
+            "phoenix: the executor was not seen to end; close it before the next task",
+            file=sys.stderr,
+        )
+        return 6
     except (EOFError, KeyboardInterrupt):
         print("phoenix: task input cancelled", file=sys.stderr)
         return 3
@@ -475,7 +499,9 @@ def _read_resume_context_resupply() -> TaskResumeContextResupply:
 def _print_summary(summary: TaskRunSummary | TaskStatusSummary) -> None:
     print(
         json.dumps(
-            asdict(summary),
+            task_status_document(summary)
+            if isinstance(summary, TaskStatusSummary)
+            else asdict(summary),
             ensure_ascii=False,
             indent=2,
             sort_keys=True,

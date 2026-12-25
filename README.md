@@ -1,7 +1,7 @@
 # Phoenix OS
 
 Phoenix OS is an experimental orchestration foundation for Python 3.12+ with an optional local administrative dashboard.
-Version `0.39.1` implements thirty-nine accepted specifications:
+Version `0.40.0` implements forty accepted specifications:
 
 - **RFC-0001 — Phoenix Kernel:** asynchronous request lifecycle, routing, authorization,
   confirmation, cancellation, deadlines, safe errors, and lifecycle events.
@@ -127,6 +127,10 @@ Version `0.39.1` implements thirty-nine accepted specifications:
   roots, bounded workspace list/read, controlled `workspace.patch`, trusted diff and exact
   approval binding, final stale-safe commit revalidation, content-free operator results,
   and separately invoked official-wheel real-provider dogfood.
+- **RFC-0040 - Governed External Executor and Approved Application Launch:**
+  one configured program opened from a normal task after a typed approval of that exact file,
+  a closed signed protocol with one external executor, and separate answers for opened,
+  not opened, and not known.
 
 The core intentionally contains no AI model, remote database driver, external vector database,
 concrete tool, concrete identity provider, password database, cloud vault, cryptographic key, job
@@ -143,6 +147,8 @@ declassification primitive, or generic ambient access to memory, workspace, host
 RFC-0037 hardens RFC-0028/RFC-0036 crash and recovery behavior without adding a second durable
 state machine, checkpoint format, authority model, transparent external-effect retry path, or
 production chaos-control surface.
+RFC-0040 opens only programs listed by the operator, through a companion that is not part of the
+package. It adds no program search, argument, shell, elevation, or remembered approval.
 The standard-library SQLite adapter is a local reference implementation; stronger storage remains behind
 the State Store and Audit Store protocols. Other integrations belong behind capability providers,
 lifecycle components, named services, sinks, allowlisted plugins, and external adapters.
@@ -459,6 +465,24 @@ The installed-package smoke is deterministic and non-networking. It exercises on
 the inert no-op reliability seam and ordinary packaged composition; model/tool content,
 checkpoint bytes, policy data, or external responses cannot select a fault point.
 
+## Governed-launch release gate
+
+RFC-0040 adds a named network-free gate for the application list, the executor protocol and its process
+lifecycle, the launch review, the recorded outcomes, and the complete `phoenix task` command:
+
+```bash
+python scripts/check_governed_launch_release.py
+```
+
+The gate runs the RFC-0040 tests with an executor written for them, which misbehaves on request. It
+checks the 26-invariant threat review and the release documents, validates the wheel and the sdist,
+rebuilds a wheel from the sdist, and installs both wheels offline in isolated environments. The
+installed smoke confirms that, without configured applications, no executor or application is reported.
+
+The gate opens no program and needs no companion, model, or network. Tests that need Windows are
+skipped elsewhere. Opening real programs belongs to the
+[operator checklist](docs/rfcs/RFC-0040-operator-checklist.md).
+
 ## Windows host-automation dogfood
 
 Gate 5 is manual and Windows-only because it exercises the interactive desktop through
@@ -490,6 +514,7 @@ steps with exit code 0 and left no Notepad process running after the graceful cl
 
 ## Release notes
 
+- [Phoenix OS 0.40.0](docs/releases/v0.40.0.md)
 - [Phoenix OS 0.39.1](docs/releases/v0.39.1.md)
 - [Phoenix OS 0.39.0](docs/releases/v0.39.0.md)
 - [Phoenix OS 0.38.0](docs/releases/v0.38.0.md)
@@ -508,7 +533,7 @@ steps with exit code 0 and left no Notepad process running after the graceful cl
 - [Phoenix OS 0.25.0](docs/releases/v0.25.0.md)
 - [Phoenix OS 0.24.0](docs/releases/v0.24.0.md)
 
-The release notes summarize durable-recovery reliability, integrated-agent, browser-automation, network-egress, effective-authority, host-automation, agent-workspace, agent-memory, multi-agent, durable-agent, agent, inference, inbound, and webhook behavior,
+The release notes summarize governed application launch, durable-recovery reliability, integrated-agent, browser-automation, network-egress, effective-authority, host-automation, agent-workspace, agent-memory, multi-agent, durable-agent, agent, inference, inbound, and webhook behavior,
 security boundaries, compatibility, migration, architecture decisions,
 validation, and package artifacts.
 
@@ -694,6 +719,12 @@ Phoenix OS 0.39.1 accepts configured folders in any order and reads names with u
 spaces, and accents. Names must match the ones stored on disk exactly:
 
 - [Migrate v0.39.0 deployments to v0.39.1 checkout names and prefix order](docs/migrations/v0.39.0-to-v0.39.1-checkout-names-and-prefix-order.md)
+
+Phoenix OS 0.40.0 lets a task open one program from a fixed list, after a typed approval of that exact
+file. Nothing is enabled by the upgrade, and tasks without applications keep their behavior:
+
+- [Migrate v0.39.1 deployments to v0.40.0 governed application launch](docs/migrations/v0.39.1-to-v0.40.0-governed-application-launch.md)
+- [Review the RFC-0040 threat model and invariants](docs/security/RFC-0040-governed-application-launch-threat-model-review.md)
 
 ## Architecture decisions
 

@@ -30,16 +30,20 @@ from phoenix_os.authority import AuthorityFreshnessValidator
 from phoenix_os.control_plane.operator_configuration import (
     OperatorConfiguration,
     OperatorProfileConfiguration,
+    OperatorWorkspaceConfiguration,
 )
 from phoenix_os.control_plane.task_policy_binding import (
     TaskCheckoutAuthorityTarget,
     TaskExecutionPolicyTargets,
+    TaskLaunchAuthorityTarget,
     TaskToolAuthorityTarget,
 )
 from phoenix_os.control_plane.task_request_mapping import (
     ServerOwnedTaskRequest,
     ServerOwnedTaskRequestMapper,
 )
+from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
+from phoenix_os.host_automation.governed_launch import GovernedApplicationLaunchToolAdapter
 from phoenix_os.integrated_agent.admission import (
     IntegratedAgentAdmission,
     IntegratedExecutionProfileSelection,
@@ -79,6 +83,14 @@ from phoenix_os.policy import SecurityContext
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def task_patch_prefixes(
+    profile: OperatorProfileConfiguration, workspace: OperatorWorkspaceConfiguration
+) -> tuple[str, ...]:
+    """A profile that may not patch gets no patch prefix, so it needs no patch permission."""
+
+    return workspace.patch_prefixes if profile.allow_workspace_patch else ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +170,21 @@ class ServerOwnedDurableIntegratedTaskRuntime:
         # The registration keeps its prefixes sorted; the operator may write them in any order.
         if checkout_registration.read_prefixes != tuple(sorted(workspace.read_prefixes)):
             raise IntegratedAgentConfigurationError()
-        if checkout_registration.patch_prefixes != tuple(sorted(workspace.patch_prefixes)):
+        if checkout_registration.patch_prefixes != tuple(
+            sorted(task_patch_prefixes(operator_profile, workspace))
+        ):
+            raise IntegratedAgentConfigurationError()
+
+        launches: tuple[TaskLaunchAuthorityTarget, ...] = ()
+        if HOST_APPLICATION_LAUNCH_TOOL_ID in composition.tool_ids:
+            adapter = composition.require_registration(HOST_APPLICATION_LAUNCH_TOOL_ID).adapter
+            if not isinstance(adapter, GovernedApplicationLaunchToolAdapter):
+                raise IntegratedAgentConfigurationError()
+            launches = tuple(
+                TaskLaunchAuthorityTarget(adapter.host.host_id, application_id)
+                for application_id in adapter.host.application_ids
+            )
+        if {str(item.application_id) for item in launches} != set(operator_profile.applications):
             raise IntegratedAgentConfigurationError()
 
         tools = tuple(
@@ -175,6 +201,7 @@ class ServerOwnedDurableIntegratedTaskRuntime:
             model_id=run_request.model_id,
             tools=tools,
             checkout=TaskCheckoutAuthorityTarget(checkout_registration),
+            launches=launches,
         )
 
 
@@ -337,6 +364,7 @@ def compose_server_owned_durable_integrated_task_runtime(
         owner_id=owner_id,
         lease_renewal_interval=lease_renewal_interval,
         read_context_utf8=read_context_utf8,
+        launches=HOST_APPLICATION_LAUNCH_TOOL_ID in profile.tool_ids,
         clock=clock,
     )
     planner: IntegratedPlanner | None = None

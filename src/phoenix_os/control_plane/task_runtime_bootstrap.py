@@ -61,6 +61,11 @@ from phoenix_os.agent.durable_sqlite import CheckoutRegistrationIdentity, SQLite
 from phoenix_os.agent.errors import AgentApprovalRejectedError
 from phoenix_os.agent.registry import ToolRegistry
 from phoenix_os.agent.workspace_authorization import WORKSPACE_PATCH_ACTION
+from phoenix_os.control_plane.application_readiness import (
+    executor_definition,
+    launchable_application,
+    registered_checkouts,
+)
 from phoenix_os.control_plane.authority_integration import (
     ControlPlaneDurableAuthorityFreshnessValidator,
     control_plane_authority_security_context,
@@ -83,6 +88,11 @@ from phoenix_os.control_plane.operator_state import StateControlPlaneOperatorReg
 from phoenix_os.control_plane.task_failure_reason import TaskFailureReason
 from phoenix_os.control_plane.task_http import ServerOwnedControlPlaneTaskHttpAdministration
 from phoenix_os.control_plane.task_interrupted_recovery import mark_interrupted_model
+from phoenix_os.control_plane.task_readiness import (
+    TaskConfigurationProblem,
+    TaskConfigurationProblemError,
+    require_task_configuration,
+)
 from phoenix_os.control_plane.task_resume_context_resupply import TaskResumeContextResupply
 from phoenix_os.control_plane.task_runtime_bridge import (
     TaskExecutionAuthority,
@@ -92,7 +102,19 @@ from phoenix_os.control_plane.task_runtime_bridge import (
 )
 from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
+    task_patch_prefixes,
 )
+from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
+from phoenix_os.host_automation.authorization import PolicyEngineHostAutomationAuthorizer
+from phoenix_os.host_automation.contracts import HostId
+from phoenix_os.host_automation.executor_protocol import LaunchOutcome
+from phoenix_os.host_automation.governed_launch import (
+    GOVERNED_LAUNCH_TOOL_ADAPTER_ID,
+    GovernedApplication,
+    GovernedLaunchHost,
+    PreparedLaunch,
+)
+from phoenix_os.host_automation.service import HostAutomationService
 from phoenix_os.inference.configuration import (
     InferenceProviderConfiguration,
     InferenceServiceConfiguration,
@@ -111,9 +133,11 @@ from phoenix_os.integrated_agent.composition import (
     integrated_checkout_patch_tool_registration,
     integrated_checkout_tool_registrations,
     integrated_development_checkout_dogfood_profile,
+    integrated_governed_launch_registration,
     integrated_plan_update_registration,
 )
 from phoenix_os.integrated_agent.contracts import (
+    IntegratedBudgetExtension,
     IntegratedDataFlowDisposition,
     IntegratedDataFlowPolicy,
     IntegratedDataFlowRoute,
@@ -144,6 +168,9 @@ _ACTOR_ID = "rfc0039-task"
 _OWNER_ID = "rfc0039-task-runtime"
 _DURABILITY_PROFILE = "rfc0039-development-checkout"
 _CREDENTIAL_PROMPT = "Operator credential: "
+_LAUNCH_HOST_ID = HostId("local")
+_MAX_LAUNCHES_PER_TASK = 3
+_LAUNCH_NOT_CONFIRMED = "phoenix: opening not confirmed, check the screen: {}\n"
 
 
 def _read_operator_confirmation(prompt: str, expected: str) -> bool:
@@ -196,6 +223,22 @@ async def _await_operator_confirmation(prompt: str, expected: str, *, window: ti
         sys.stderr.write("\nphoenix: no answer in time; nothing was approved\n")
         sys.stderr.flush()
         return False
+
+
+def _discard_typed_ahead() -> None:
+    """Forget the keys pressed before a review appeared, because they cannot be an answer to it."""
+
+    if not sys.stdin.isatty():
+        return
+    if sys.platform == "win32":
+        import msvcrt
+
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    else:
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
 
 
 def _terminal_safe_review_text(value: str) -> str:
@@ -270,13 +313,87 @@ def _show_changed_files(
         pass  # A lost terminal must not hide the recorded status.
 
 
-class _StandalonePatchApprovalResolver:
-    """Operator-driven two-phase approval for the standalone RFC-0039 patch path."""
+def _show_opened_programs(
+    resolver: _StandalonePatchApprovalResolver, *, finished: bool, resumed: bool
+) -> None:
+    """Tell the operator which programs Phoenix opened, whatever the model says about it."""
 
-    def __init__(self, approval_service: InMemoryToolApprovalService) -> None:
+    opened, unconfirmed = resolver.opened_programs, resolver.unconfirmed_program
+    if not finished and not opened and unconfirmed is None:
+        return
+    label = "programs opened since the task was resumed" if resumed else "programs opened"
+    lines = []
+    if opened or unconfirmed is None:
+        lines.append(f"phoenix: {label}: {', '.join(opened) or 'none'}\n")
+    if unconfirmed is not None:
+        lines.append(_LAUNCH_NOT_CONFIRMED.format(unconfirmed))
+    _tell_operator(lines)
+
+
+def _show_unconfirmed_result(summary: TaskStatusSummary) -> None:
+    """Repeat what the operator would have seen if Phoenix had not stopped in the middle."""
+
+    lines = []
+    if summary.unconfirmed_application is not None:
+        lines.append(_LAUNCH_NOT_CONFIRMED.format(summary.unconfirmed_application))
+    if summary.recover_expected_version is not None:
+        lines.append(
+            "phoenix: if this task was stopped, close it with: phoenix task recover "
+            f"{summary.run_id} --expected-version {summary.recover_expected_version} "
+            "--config <the same file>\n"
+        )
+    if lines:
+        _tell_operator(lines)
+
+
+def _tell_operator(lines: list[str]) -> None:
+    try:
+        sys.stderr.write("\n" + "".join(lines))
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # A lost terminal must not hide the recorded status.
+
+
+def _launch_review_text(
+    challenge: ToolApprovalChallenge, prepared: PreparedLaunch, *, asked_by: str
+) -> str:
+    """Render one launch from what Phoenix prepared. Each value stays on its own line."""
+
+    fields = {
+        "run_id": str(challenge.run_id),
+        "asked by": f"model {asked_by}, in this task",
+        "application": str(prepared.application_id),
+        "program": prepared.program,
+        "starts in": prepared.working_directory,
+        "arguments": "none",
+        "sha256": prepared.sha256,
+    }
+    if not all(fields.values()):
+        raise AgentApprovalRejectedError()
+    text = "\nPhoenix application launch review\n"
+    for name, value in fields.items():
+        shown = _terminal_safe_review_text(value).replace("\n", "\\x0a")
+        text += f"  {name + ':':<14}{shown}\n"
+    return text
+
+
+class _StandalonePatchApprovalResolver:
+    """Ask the operator at this terminal about each patch and each program of one task."""
+
+    def __init__(
+        self,
+        approval_service: InMemoryToolApprovalService,
+        *,
+        patches: bool = True,
+        launches_asked_by: str | None = None,
+    ) -> None:
         if not isinstance(approval_service, InMemoryToolApprovalService):
             raise TypeError("approval_service must be InMemoryToolApprovalService")
         self._approval_service = approval_service
+        self._patches = patches
+        self._launches_asked_by = launches_asked_by
+        self._opened_programs: list[str] = []
+        self._unconfirmed_program: str | None = None
         self._approver: SecurityContext | None = None
         self._applied_paths: list[str] = []
         self._unconfirmed_path: str | None = None
@@ -294,6 +411,22 @@ class _StandalonePatchApprovalResolver:
         return self._unconfirmed_path
 
     @property
+    def reviews_launches(self) -> bool:
+        return self._launches_asked_by is not None
+
+    @property
+    def opened_programs(self) -> tuple[str, ...]:
+        """Return each launch that created a process, in order."""
+
+        return tuple(self._opened_programs)
+
+    @property
+    def unconfirmed_program(self) -> str | None:
+        """Return the application of an approved launch whose result is not known."""
+
+        return self._unconfirmed_program
+
+    @property
     def approval_service(self) -> InMemoryToolApprovalService:
         return self._approval_service
 
@@ -301,7 +434,8 @@ class _StandalonePatchApprovalResolver:
         if self._approver is not None:
             raise RuntimeError("standalone patch approval resolver is already bound")
         context = control_plane_authority_security_context(authentication)
-        if WORKSPACE_PATCH_ACTION not in context.permissions:
+        # A missing launch permission refuses only the launch, and the refusal names the command.
+        if self._patches and WORKSPACE_PATCH_ACTION not in context.permissions:
             raise AgentApprovalRejectedError()
         self._approver = context
 
@@ -397,6 +531,34 @@ class _StandalonePatchApprovalResolver:
         except (OSError, ValueError):
             pass  # The patch is already applied and recorded; a lost terminal cannot undo it.
 
+    async def resolve_prepared_launch(
+        self, challenge: ToolApprovalChallenge, prepared: PreparedLaunch, *, reading: timedelta
+    ) -> ToolApprovalEvidence:
+        """Show the whole prepared launch and require exact OPEN confirmation."""
+
+        context = self._bound_context(challenge)
+        asked_by = self._launches_asked_by
+        if asked_by is None or challenge.adapter_id != GOVERNED_LAUNCH_TOOL_ADAPTER_ID:
+            raise AgentApprovalRejectedError()
+        # A review that cannot be written whole raises here, and the caller refuses the launch.
+        sys.stderr.write(_launch_review_text(challenge, prepared, asked_by=asked_by))
+        sys.stderr.flush()
+        _discard_typed_ahead()
+        if not await _await_operator_confirmation(
+            "Type OPEN to open exactly this program once: ", "OPEN", window=reading
+        ):
+            raise AgentApprovalRejectedError()
+        return await self._approval_service.approve(challenge.approval_id, context)
+
+    def report_launch(self, *, application: str, outcome: LaunchOutcome, stays_open: bool) -> None:
+        """Keep what is known about one approved launch for the end of the task."""
+
+        if outcome is LaunchOutcome.CREATED:
+            seen = "" if stays_open else " (started; Phoenix did not see it stay open)"
+            self._opened_programs.append(application + seen)
+        elif outcome is LaunchOutcome.UNKNOWN:
+            self._unconfirmed_program = application
+
     def _bound_context(self, challenge: ToolApprovalChallenge) -> SecurityContext:
         if not isinstance(challenge, ToolApprovalChallenge):
             raise TypeError("challenge must be ToolApprovalChallenge")
@@ -419,6 +581,7 @@ class _RuntimeSurface:
     policy: PolicyEngine
     profile: OperatorProfileConfiguration
     approval_resolver: _StandalonePatchApprovalResolver | None = None
+    launch_host: GovernedLaunchHost | None = None
 
 
 class StandaloneTaskRuntimeBridge:
@@ -426,6 +589,11 @@ class StandaloneTaskRuntimeBridge:
 
     requires_resume_context_resupply = True
     accepts_resume_task_text = True
+
+    def require_ready(
+        self, *, configuration: OperatorConfiguration, profile: OperatorProfileConfiguration
+    ) -> None:
+        require_task_configuration(configuration, profile)
 
     def run(
         self,
@@ -580,6 +748,8 @@ class StandaloneTaskRuntimeBridge:
         context_resupply: TaskResumeContextResupply | None = None,
         expected_version: int | None = None,
     ) -> TaskRunSummary | TaskStatusSummary:
+        if action in {"run", "resume"} and profile.context_paths:
+            raise TaskConfigurationProblemError(TaskConfigurationProblem.CONTEXT_PATHS)
         credential = _read_operator_credential()
         surface = await _compose_runtime(configuration, profile)
         runtime = surface.runtime
@@ -652,7 +822,9 @@ class StandaloneTaskRuntimeBridge:
             if run_id is None:
                 raise ValueError("run id is required")
             if action == "status":
-                return await administration.status(authentication, run_id=run_id)
+                status = await administration.status(authentication, run_id=run_id)
+                _show_unconfirmed_result(status)
+                return status
             if action == "cancel":
                 return _task_run_summary(await administration.cancel(authentication, run_id=run_id))
             if action == "recover":
@@ -672,15 +844,15 @@ class StandaloneTaskRuntimeBridge:
                     lease_owner_id=_OWNER_ID,
                     clock=lambda: datetime.now(UTC),
                 )
-                return _task_run_summary(
-                    project_authorized_durable_task_status(
-                        configuration=configuration,
-                        operator_profile=profile,
-                        execution_profile=owner.profile,
-                        checkpoint=checkpoint,
-                        now=datetime.now(UTC),
-                    )
+                status = project_authorized_durable_task_status(
+                    configuration=configuration,
+                    operator_profile=profile,
+                    execution_profile=owner.profile,
+                    checkpoint=checkpoint,
+                    now=datetime.now(UTC),
                 )
+                _show_unconfirmed_result(status)
+                return _task_run_summary(status)
             if action == "resume":
                 if task_text is not None:
                     outcome = _task_run_summary(
@@ -702,20 +874,32 @@ class StandaloneTaskRuntimeBridge:
             raise RuntimeError("unknown task action")
         finally:
             credential = ""
-            if action in {"run", "resume"}:
-                _show_changed_files(
-                    approval_resolver,
-                    run_state=None if outcome is None else outcome.status,
-                    resumed=action == "resume",
-                )
-            if approval_resolver is not None:
-                approval_resolver.unbind()
-            if access is not None and session_token is not None:
+            try:
+                if surface.launch_host is not None:
+                    # The task does not end before every process of its executor is gone.
+                    await surface.launch_host.close()
+            finally:
+                if action in {"run", "resume"}:
+                    _show_changed_files(
+                        approval_resolver,
+                        run_state=None if outcome is None else outcome.status,
+                        resumed=action == "resume",
+                    )
+                    if approval_resolver is not None and approval_resolver.reviews_launches:
+                        started = outcome is not None or (
+                            action == "run" and session_token is not None
+                        )
+                        _show_opened_programs(
+                            approval_resolver, finished=started, resumed=action == "resume"
+                        )
+                if approval_resolver is not None:
+                    approval_resolver.unbind()
                 try:
-                    await access.logout(session_token)
+                    if access is not None and session_token is not None:
+                        await access.logout(session_token)
                 finally:
                     session_token = None
-            await runtime.stop()
+                    await runtime.stop()
 
 
 def _task_run_summary(summary: TaskStatusSummary) -> TaskRunSummary:
@@ -749,8 +933,9 @@ async def _profile_for_existing_run(
     configuration: OperatorConfiguration,
     run_id: str,
 ) -> OperatorProfileConfiguration:
-    runtime_configuration = _runtime_configuration(configuration)
-    store = SQLiteDurableRunStore(runtime_configuration.durable_state_path)
+    if configuration.runtime is None:
+        raise TaskConfigurationProblemError(TaskConfigurationProblem.NO_DURABLE_STATE)
+    store = SQLiteDurableRunStore(configuration.runtime.durable_state_path)
     try:
         checkpoint = await store.get_current(integrated_durable_run_id(AgentRunId(UUID(run_id))))
     finally:
@@ -763,12 +948,14 @@ async def _profile_for_existing_run(
         if _agent_id(profile) == checkpoint.metadata.agent_id
     )
     if len(matches) != 1:
-        raise ValueError("existing task profile cannot be resolved uniquely")
+        raise TaskConfigurationProblemError(TaskConfigurationProblem.PROFILE_NOT_FOUND)
     return matches[0]
 
 
 def _standalone_development_data_flow_policy(
     checkout: RegisteredDevelopmentCheckoutAdapter,
+    *,
+    launches: bool = False,
 ) -> IntegratedDataFlowPolicy:
     """Allow only the provenance routes required by the bounded development task."""
 
@@ -790,12 +977,15 @@ def _standalone_development_data_flow_policy(
         ),
         ("tool", IntegratedDataSourceKind.TOOL_RESULT, None, ()),
     )
-    sink_specs = (
+    sink_specs: tuple[tuple[str, IntegratedDataSink, bool], ...] = (
         ("model", IntegratedDataSink.MODEL, False),
         ("workspace", IntegratedDataSink.WORKSPACE, False),
         ("orchestration", IntegratedDataSink.ORCHESTRATION_STATE, False),
         ("result", IntegratedDataSink.USER_RESULT, True),
     )
+    if launches:
+        # Any text may lead the model to ask. Only a configured name can pass, and a person decides.
+        sink_specs += (("host", IntegratedDataSink.HOST_EFFECT, False),)
 
     return IntegratedDataFlowPolicy(
         tuple(
@@ -814,10 +1004,20 @@ def _standalone_development_data_flow_policy(
     )
 
 
+def _standalone_service_limits(launch_host: GovernedLaunchHost | None) -> AgentLimits:
+    """Give one tool call the time of a whole launch, which includes the time to read."""
+
+    limits = AgentLimits()
+    if launch_host is None:
+        return limits
+    return replace(limits, tool_call_timeout=max(limits.tool_call_timeout, launch_host.times.total))
+
+
 def _standalone_development_agent_limits(
     operator_model: OperatorModelConfiguration,
+    defaults: AgentLimits | None = None,
 ) -> AgentLimits:
-    defaults = AgentLimits()
+    defaults = defaults or AgentLimits()
     return replace(
         defaults,
         max_output_tokens=min(
@@ -905,10 +1105,31 @@ def _running_installation_roots() -> tuple[Path, ...]:
     return (package, Path(sys.prefix))
 
 
+def _launch_host(
+    configuration: OperatorConfiguration, operator_profile: OperatorProfileConfiguration
+) -> GovernedLaunchHost | None:
+    """Compose the programs of this profile. No process starts before the model asks for one."""
+
+    if not operator_profile.applications:
+        return None
+    applications = [configuration.application(name) for name in operator_profile.applications]
+    (executor_name,) = {application.executor_name for application in applications}
+    return GovernedLaunchHost(
+        host_id=_LAUNCH_HOST_ID,
+        executor=executor_definition(configuration.executor(executor_name)),
+        applications=[
+            GovernedApplication(launchable_application(application), application.expected_digest)
+            for application in applications
+        ],
+        checkouts=registered_checkouts(configuration),
+    )
+
+
 async def _compose_runtime(
     configuration: OperatorConfiguration,
     operator_profile: OperatorProfileConfiguration,
 ) -> _RuntimeSurface:
+    require_task_configuration(configuration, operator_profile, starts=False)
     runtime_configuration = _runtime_configuration(configuration)
     if configuration.inference is None:
         raise ValueError("task runtime requires inference configuration")
@@ -926,6 +1147,8 @@ async def _compose_runtime(
         runtime_configuration.durable_state_path,
         workspace,
     )
+    # The identity above keeps every configured prefix. The task gets only those it may use.
+    workspace = replace(workspace, patch_prefixes=task_patch_prefixes(operator_profile, workspace))
     checkout = RegisteredDevelopmentCheckoutAdapter(
         workspace_id=identity.workspace_id,
         workspace_name=workspace.workspace_name,
@@ -937,6 +1160,8 @@ async def _compose_runtime(
         protected_roots=_running_installation_roots(),
     )
 
+    launch_host = _launch_host(configuration, operator_profile)
+    service_limits = _standalone_service_limits(launch_host)
     policy = PolicyEngine()
     execution_profile_id = IntegratedExecutionProfileId(
         f"rfc0039-{_stable_token(operator_profile.profile_name)}"
@@ -945,11 +1170,19 @@ async def _compose_runtime(
         profile_id=execution_profile_id,
         generation=IntegratedExecutionProfileGeneration(identity.generation),
         agent_id=_agent_id(operator_profile),
-        data_flow_policy=_standalone_development_data_flow_policy(checkout),
+        data_flow_policy=_standalone_development_data_flow_policy(
+            checkout, launches=launch_host is not None
+        ),
         registration=checkout.registration,
-        limits=_standalone_development_agent_limits(operator_model),
+        limits=_standalone_development_agent_limits(operator_model, service_limits),
+        budget_extension=(
+            None
+            if launch_host is None
+            else IntegratedBudgetExtension(max_host_operations=_MAX_LAUNCHES_PER_TASK)
+        ),
         durability_profile=_DURABILITY_PROFILE,
         allow_workspace_patch=operator_profile.allow_workspace_patch,
+        launch_host_id=None if launch_host is None else launch_host.host_id,
     ).execution_profile
     guard = IntegratedAgentExecutionGuard(execution_profile)
     planner = IntegratedPlanner(execution_profile, provenance_provider=guard)
@@ -960,12 +1193,15 @@ async def _compose_runtime(
         authorizer,
         guard,
         planner,
+        policy,
+        launch_host,
     )
     service_configuration = AgentServiceConfiguration(
         agent_id=execution_profile.agent_id,
         provider_id=operator_model.descriptor.provider_id,
         model_id=operator_model.descriptor.model_id,
         tools=tuple(AgentToolConfiguration(item) for item in composition.descriptors),
+        limits=service_limits,
         metadata={CONTEXT_TRANSFORM_METADATA_KEY: CONTEXT_TRANSFORM_VERSION}
         if operator_profile.read_context_utf8
         else {},
@@ -1008,7 +1244,15 @@ async def _compose_runtime(
     providers = _ollama_providers(configuration, task_model_binding, transport_limits)
     approval_service: InMemoryToolApprovalService | None = None
     approval_resolver: _StandalonePatchApprovalResolver | None = None
-    if operator_profile.allow_workspace_patch:
+    if launch_host is not None:
+        times = launch_host.times
+        approval_service = InMemoryToolApprovalService(ttl=times.reading + times.settling)
+        approval_resolver = _StandalonePatchApprovalResolver(
+            approval_service,
+            patches=operator_profile.allow_workspace_patch,
+            launches_asked_by=operator_profile.model_name,
+        )
+    elif operator_profile.allow_workspace_patch:
         approval_service = InMemoryToolApprovalService()
         approval_resolver = _StandalonePatchApprovalResolver(approval_service)
 
@@ -1052,6 +1296,7 @@ async def _compose_runtime(
         policy=policy,
         profile=operator_profile,
         approval_resolver=approval_resolver,
+        launch_host=launch_host,
     )
 
 
@@ -1061,6 +1306,8 @@ def _tool_composition(
     authorizer: PolicyEngineCheckoutWorkspaceAuthorizer,
     guard: IntegratedAgentExecutionGuard,
     planner: IntegratedPlanner,
+    policy: PolicyEngine,
+    launch_host: GovernedLaunchHost | None = None,
 ) -> IntegratedAgentToolComposition:
     plan_binding = execution_profile.require_tool_binding(INTEGRATED_PLAN_UPDATE_TOOL_ID)
     if not isinstance(plan_binding, IntegratedLocalTransformBinding):
@@ -1083,6 +1330,16 @@ def _tool_composition(
                 _bridge(execution_profile, patch_tool_id),
                 checkout,
                 authorizer,
+            )
+        )
+    if launch_host is not None:
+        registrations.append(
+            integrated_governed_launch_registration(
+                _bridge(execution_profile, HOST_APPLICATION_LAUNCH_TOOL_ID),
+                HostAutomationService(
+                    adapter=launch_host, authorizer=PolicyEngineHostAutomationAuthorizer(policy)
+                ),
+                launch_host,
             )
         )
     return IntegratedAgentToolComposition(execution_profile, tuple(registrations))

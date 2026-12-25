@@ -119,6 +119,8 @@ class _FakeAdministration:
 
 def _summary(state: str) -> object:
     return SimpleNamespace(
+        unconfirmed_application=None,
+        recover_expected_version=None,
         schema_version=1,
         task_id="task-1",
         run_id="11111111-1111-1111-1111-111111111111",
@@ -448,7 +450,7 @@ def test_standalone_development_agent_limits_are_model_bounded(
 
 def test_compose_runtime_wires_model_bounded_standalone_agent_limits() -> None:
     source = inspect.getsource(bootstrap._compose_runtime)
-    assert "limits=_standalone_development_agent_limits(operator_model)" in source
+    assert "limits=_standalone_development_agent_limits(operator_model, service_limits)" in source
 
 
 def test_standalone_task_model_binding_enforces_envelope_schema_and_preserves_pin() -> None:
@@ -533,7 +535,7 @@ def test_compose_runtime_wires_same_structured_binding_to_policy_and_provider() 
 
 def test_compose_runtime_wires_nonempty_standalone_development_data_flow_policy() -> None:
     source = inspect.getsource(bootstrap._compose_runtime)
-    assert "data_flow_policy=_standalone_development_data_flow_policy(checkout)" in source
+    assert "data_flow_policy=_standalone_development_data_flow_policy(" in source
     assert "data_flow_policy=IntegratedDataFlowPolicy()" not in source
 
 

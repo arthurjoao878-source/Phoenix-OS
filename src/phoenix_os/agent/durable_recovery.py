@@ -227,6 +227,18 @@ class DurableIndeterminateRecoveryCoordinator(Protocol):
     ) -> Awaitable[DurableRecoveryAssessment]: ...
 
 
+_STARTED_ATTEMPTS = {
+    ExecutionAttemptKind.MODEL_TURN: (
+        (RecoveryPoint.ACTIVE_MODEL_ATTEMPT, RecoveryDisposition.MARK_INDETERMINATE_MODEL),
+        CheckpointNextOperation.MODEL_TURN,
+    ),
+    ExecutionAttemptKind.TOOL_INVOCATION: (
+        (RecoveryPoint.ACTIVE_TOOL_ATTEMPT, RecoveryDisposition.MARK_INDETERMINATE_TOOL),
+        CheckpointNextOperation.TOOL_INVOCATION,
+    ),
+}
+
+
 @runtime_checkable
 class DurableSameLeaseIndeterminateRecoveryCoordinator(Protocol):
     """Persist STARTED as indeterminate using one caller-owned current lease."""
@@ -239,6 +251,7 @@ class DurableSameLeaseIndeterminateRecoveryCoordinator(Protocol):
         now: datetime,
         clock: Callable[[], datetime],
         reason: IndeterminateReason = IndeterminateReason.PROVIDER_STATUS_UNKNOWN,
+        kind: ExecutionAttemptKind = ExecutionAttemptKind.MODEL_TURN,
     ) -> Awaitable[DurableRecoveryAssessment]: ...
 
 
@@ -578,8 +591,12 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         now: datetime,
         clock: Callable[[], datetime],
         reason: IndeterminateReason = IndeterminateReason.PROVIDER_STATUS_UNKNOWN,
+        kind: ExecutionAttemptKind = ExecutionAttemptKind.MODEL_TURN,
     ) -> DurableRecoveryAssessment:
-        """Persist one STARTED model attempt as indeterminate without reacquiring its lease."""
+        """Persist one STARTED attempt as indeterminate without reacquiring its lease.
+
+        Only a model attempt is accepted, unless the caller asks for a tool attempt.
+        """
 
         self._ensure_open()
         self._require_run_id(run_id)
@@ -590,6 +607,9 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
             raise TypeError("clock must be callable")
         if not isinstance(reason, IndeterminateReason):
             raise TypeError("reason must be IndeterminateReason")
+        if not isinstance(kind, ExecutionAttemptKind):
+            raise TypeError("kind must be ExecutionAttemptKind")
+        classification, operation = _STARTED_ATTEMPTS[kind]
 
         authoritative_lease = await self._lease_manager.require_current(lease, now=now)
         if authoritative_lease != lease:
@@ -606,11 +626,10 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         attempt = checkpoint.metadata.active_attempt
         if (
             not compatibility.compatible
-            or point is not RecoveryPoint.ACTIVE_MODEL_ATTEMPT
-            or disposition is not RecoveryDisposition.MARK_INDETERMINATE_MODEL
-            or checkpoint.metadata.next_operation is not CheckpointNextOperation.MODEL_TURN
+            or (point, disposition) != classification
+            or checkpoint.metadata.next_operation is not operation
             or attempt is None
-            or attempt.kind is not ExecutionAttemptKind.MODEL_TURN
+            or attempt.kind is not kind
             or attempt.status is not ExecutionAttemptStatus.STARTED
         ):
             raise AgentStateConflictError()
@@ -625,11 +644,7 @@ class StartupDurableRecoveryCoordinator(DurableRecoveryCoordinator):
         )
         if authoritative_lease != lease or await self._store.get_current(run_id) != checkpoint:
             raise AgentStateConflictError()
-        point, disposition = classify_recovery_checkpoint(checkpoint, now=mutation_now)
-        if (
-            point is not RecoveryPoint.ACTIVE_MODEL_ATTEMPT
-            or disposition is not RecoveryDisposition.MARK_INDETERMINATE_MODEL
-        ):
+        if classify_recovery_checkpoint(checkpoint, now=mutation_now) != classification:
             raise AgentStateConflictError()
 
         transitioned = await self._attempt_recorder.mark_indeterminate(

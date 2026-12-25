@@ -407,7 +407,7 @@ async def test_start_deadline_rolls_back_and_becomes_domain_error() -> None:
 
     async def slow_start(context: RuntimeContext) -> None:
         del context
-        await asyncio.sleep(1)
+        await asyncio.Event().wait()
 
     runtime, _, _ = make_runtime(
         components=(
@@ -416,8 +416,9 @@ async def test_start_deadline_rolls_back_and_becomes_domain_error() -> None:
         )
     )
 
+    # The first component must have started, also on a machine that stops for a moment.
     with pytest.raises(RuntimeDeadlineExceededError) as captured:
-        await runtime.start(deadline=0.001)
+        await runtime.start(deadline=1)
 
     assert captured.value.phase is RuntimePhase.START
     assert calls == ["rollback"]
