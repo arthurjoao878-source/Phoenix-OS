@@ -44,13 +44,18 @@ def test_v0400_package_and_docs_contract() -> None:
         assert phrase in changelog
 
 
-def test_v0400_release_notes_follow_the_state_of_the_publication() -> None:
+def test_v0400_release_notes_record_the_publication() -> None:
     release = _read(_RELEASE)
-    published = "**Released:** 2026-12-" in release
-    assert ("**Release candidate finalized:** 2026-12-" in release) is not published
-    assert ("**Publication:** pending" in release) is not published
-    assert ("annotated Git tag `v0.40.0`" in release) is published
-    assert len(re.findall(r"SHA256 `[0-9a-f]{64}`", release)) == (3 if published else 0)
+    assert "**Released:** 2026-12-25" in release
+    assert "**Release candidate finalized:**" not in release
+    assert "**Publication:** pending" not in release
+    assert "annotated Git tag `v0.40.0`" in release
+    assert re.findall(r"SHA256 `([0-9a-f]{64})`", release) == [
+        "8a4bc389c3e07bf67fd7244ee23047d1be895a420097a8c1a7e400326aae904b",
+        "1a3334b147d6ee16e70b89b9818527d76ae37791bb8bf78a4fdd6c4f487df7a6",
+        "95ee426af79705eb7c29a20e3f0957de885bc9675573f98eebab29202ba0c320",
+    ]
+    assert "- [x] Publication, only after a separate explicit authorization" in _read(_RFC)
     for path in (_MIGRATION, _REVIEW, _CHECKLIST):
         assert f"`{path.relative_to(_ROOT).as_posix()}`" in release
     for heading in (
