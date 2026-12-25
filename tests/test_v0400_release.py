@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -68,8 +69,11 @@ def test_v0400_migration_example_is_a_configuration_that_runs_tasks(tmp_path: Pa
     migration = _read(_MIGRATION)
     example = re.search(r"(?s)   ```toml\n(.+?)   ```", migration)
     assert example is not None
+    text = re.sub(r"(?m)^   ", "", example[1])
+    if sys.platform != "win32":  # Only the program has a Windows path on every system.
+        text = re.sub(r'(?m)^(?!executable)(\w+ = )"C:/', r'\1"/', text)
     path = tmp_path / "phoenix.toml"
-    path.write_text(re.sub(r"(?m)^   ", "", example[1]), encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
 
     configuration = load_operator_configuration(path)
     (profile,) = configuration.profiles

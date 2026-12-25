@@ -73,7 +73,7 @@ from phoenix_os.control_plane.task_failure_reason import (
     TaskFailureReason,
     task_failure_reason,
 )
-from phoenix_os.host_automation import executor_session, governed_launch
+from phoenix_os.host_automation import executor_session, governed_launch, windows_effects
 from phoenix_os.host_automation.authorization import host_application_resource
 from phoenix_os.host_automation.contracts import (
     HostApplicationId,
@@ -145,6 +145,16 @@ _TIMES = LaunchTimes(
 @pytest.fixture(autouse=True)
 def not_elevated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(executor_session, "process_is_elevated", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def native_program_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A program must have a Windows path. Elsewhere, test the rest with files of that system."""
+
+    if sys.platform != "win32":
+        monkeypatch.setattr(
+            windows_effects, "_validated_local_windows_path", lambda value, **_rule: value
+        )
 
 
 class _Authorizer:
