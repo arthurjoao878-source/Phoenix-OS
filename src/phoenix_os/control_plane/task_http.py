@@ -78,6 +78,7 @@ from phoenix_os.control_plane.task_runtime_bridge import (
     TaskRuntimeBridgeValidationError,
     TaskStatusSummary,
     project_authorized_durable_task_status,
+    task_status_document,
 )
 from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
@@ -686,7 +687,7 @@ class ControlPlaneTaskHttpAdapter:
 
             if not isinstance(summary, TaskStatusSummary):
                 raise _AdministrationContractError()
-            return response_status, _summary_to_dict(summary), dict(_NO_STORE)
+            return response_status, task_status_document(summary), dict(_NO_STORE)
         except ControlPlaneDurableSessionCsrfRejectedError:
             return HTTPStatus.FORBIDDEN, {"error": "request_rejected"}, dict(_NO_STORE)
         except (
@@ -751,31 +752,6 @@ def _task_route(path: str) -> tuple[str, str | None] | None:
     if len(parts) == 2 and parts[1] in {"cancel", "resume"}:
         return parts[1], run_id
     return None
-
-
-def _summary_to_dict(summary: TaskStatusSummary) -> dict[str, object]:
-    return {
-        "schema_version": summary.schema_version,
-        "task_id": summary.task_id,
-        "run_id": summary.run_id,
-        "profile_name": summary.profile_name,
-        "provider_id": summary.provider_id,
-        "model_id": summary.model_id,
-        "run_state": summary.run_state,
-        "current_step_category": summary.current_step_category,
-        "model_turns_used": summary.model_turns_used,
-        "model_turns_max": summary.model_turns_max,
-        "tool_calls_used": summary.tool_calls_used,
-        "tool_calls_max": summary.tool_calls_max,
-        "accepted_tool_proposals": summary.accepted_tool_proposals,
-        "rejected_tool_proposals": summary.rejected_tool_proposals,
-        "deadline_state": summary.deadline_state,
-        "cancellation_state": summary.cancellation_state,
-        "provider_failure_category": summary.provider_failure_category,
-        "durable_recovery_disposition": summary.durable_recovery_disposition,
-        "terminal_category": summary.terminal_category,
-        "workspace_patch_leftover_name": summary.workspace_patch_leftover_name,
-    }
 
 
 def _json_object(body: bytes) -> dict[str, object]:

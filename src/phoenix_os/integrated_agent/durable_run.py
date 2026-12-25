@@ -85,6 +85,8 @@ from phoenix_os.agent.loop import (
 from phoenix_os.agent.state import AgentBudgetSnapshot, AgentCancellationToken
 from phoenix_os.agent.tools import ToolAdapter, ToolDescriptor, ToolFinalAdmissionValidator
 from phoenix_os.authority import AuthorityFreshnessValidator
+from phoenix_os.host_automation.launch_driver import GovernedLaunchDurableToolExecutionDriver
+from phoenix_os.host_automation.launch_record import launch_record
 from phoenix_os.integrated_agent.admission import IntegratedAgentRunBinding
 from phoenix_os.integrated_agent.contracts import IntegratedDataProvenance
 from phoenix_os.integrated_agent.durable_recovery import (
@@ -285,6 +287,7 @@ def _create_checkout_read_durable_tool_execution_driver(
     approval_service: ToolApprovalService | None = None,
     approval_resolver: ToolApprovalResolver | None = None,
     read_context_utf8: bool = False,
+    launches: bool = False,
 ) -> AgentToolExecutionDriver:
     if not isinstance(read_budget, CheckoutReadCumulativeByteBudget):
         raise TypeError("read_budget must be CheckoutReadCumulativeByteBudget")
@@ -313,6 +316,7 @@ def _create_checkout_read_durable_tool_execution_driver(
         lease_manager=durable_stack.lease_manager,
         lease=lease,
         metadata_projector=durable_stack.metadata_projector,
+        invocation_record=launch_record if launches else None,
     )
     keepalive_factory = StoreBackedDurableLeaseKeepaliveFactory(
         lease_manager=durable_stack.lease_manager,
@@ -320,8 +324,20 @@ def _create_checkout_read_durable_tool_execution_driver(
         clock=clock,
     )
     keepalive_factory.require_compatible(lease)
-    return CheckoutPatchDurableToolExecutionDriver(
+    driver = CheckoutPatchDurableToolExecutionDriver(
         fallback=fallback,
+        binding_provider=binding_provider,
+        recorder=recorder,
+        approval_service=approval_service,
+        approval_resolver=approval_resolver,
+        lease_keepalive_factory=keepalive_factory,
+        lease=lease,
+        clock=clock,
+    )
+    if not launches:
+        return driver
+    return GovernedLaunchDurableToolExecutionDriver(
+        fallback=driver,
         binding_provider=binding_provider,
         recorder=recorder,
         approval_service=approval_service,
@@ -558,9 +574,10 @@ class IntegratedDurableRunCoordinator:
         clock: Callable[[], datetime] = _utc_now,
         checkpoint_id_factory: Callable[[], CheckpointId] = CheckpointId,
         read_context_utf8: bool = False,
+        launches: bool = False,
     ) -> None:
-        if type(read_context_utf8) is not bool:
-            raise TypeError("read_context_utf8 must be a boolean")
+        if type(read_context_utf8) is not bool or type(launches) is not bool:
+            raise TypeError("read_context_utf8 and launches must be booleans")
         if not isinstance(service, IntegratedDurableAgentServiceDelegate):
             raise TypeError("service must implement IntegratedDurableAgentServiceDelegate")
         if not isinstance(durable_stack, DurableAgentRuntimeStack):
@@ -584,6 +601,7 @@ class IntegratedDurableRunCoordinator:
 
         self._service = service
         self._read_context_utf8 = read_context_utf8
+        self._launches = launches
         self._durable_stack = durable_stack
         self._root_provider = root_provider
         self._owner_id = owner_id
@@ -699,6 +717,7 @@ class IntegratedDurableRunCoordinator:
                 approval_service=approval_service,
                 approval_resolver=approval_resolver,
                 read_context_utf8=self._read_context_utf8,
+                launches=self._launches,
             )
             if _authority_freshness is None:
                 result = await self._service.run(
@@ -835,6 +854,7 @@ class IntegratedDurableRunCoordinator:
                 clock=self._clock,
                 approval_service=approval_service,
                 approval_resolver=approval_resolver,
+                launches=self._launches,
             )
             service = self._service
             if not isinstance(service, IntegratedDurableAgentContinuationServiceDelegate):

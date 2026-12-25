@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.40.0] - 2026-12-25
+
+### Added
+- `phoenix task` can open one program from a fixed list after the operator approves that exact file, as specified in RFC-0040. A profile lists the names in `applications`; the model chooses only among them. A separate process, configured in `[executors]`, opens the program from one signed order.
+- Phoenix shows the program file, its folder, and its SHA-256, and waits up to 120 seconds for `OPEN`. Every task with programs ends with what was opened, was not opened, or is not known.
+- `phoenix config digests` shows the current SHA-256 of each configured model, executor, and program.
+- `phoenix operator permissions` adds the permissions that the configuration needs to an existing operator, after `GRANT`.
+- `phoenix doctor` checks the executor, the programs, the platform, and elevation. It opens nothing.
+- `phoenix task recover` also closes an interrupted launch, without ordering it again. `phoenix task status` shows the command and the version that it needs, for an interrupted launch or model call.
+- `phoenix task` and `phoenix doctor` say when a configured folder is spelled differently on disk.
+- Added the RFC-0040 threat-model review, operator checklist, and `python scripts/check_governed_launch_release.py`.
+
+### Changed
+- `phoenix doctor` reports a profile as ready only when a task would accept it, and exits with an error otherwise. The configured model must have `expected_digest`, and `context_paths` is not supported in tasks.
+- The file written by `phoenix config init` no longer suggests `context_paths`, and explains how to find the digest of the model.
+
+### Fixed
+- An invalid configuration says the table, the field, and the reason. Before, it only said `configuration invalid`.
+- A task whose model has no `expected_digest`, or whose profile has `context_paths`, is refused with one sentence before the task text is typed. Before, it ended with a Python error.
+- A profile with `allow_workspace_patch = false` works over a workspace with `patch_prefixes`. Before, every task ended with `task authorization rejected`.
+
+### Security
+- Each approval is bound to the program, its digest and folder, the executor, and the run, and is used once. Policy and the file are checked again after it. Only an authenticated person bound to the task can give it.
+- The executor ends with Phoenix, and a task ends only when every process of the executor was seen to exit.
+- Programs, executors, and interpreters inside a registered checkout, or behind a link are refused. Phoenix does not launch while it runs elevated.
+
+### Compatibility
+- Without `applications`, no executor starts and no launch tool exists. No database schema changed. Earlier versions refuse a configuration with the new tables. The network-egress release artifact gate accepts the exact v0.40.0 artifact names; future versions remain rejected.
+
 ## [0.39.1] - 2026-12-24
 
 ### Added

@@ -53,3 +53,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 python scripts/check_reliability_release.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+python scripts/check_governed_launch_release.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

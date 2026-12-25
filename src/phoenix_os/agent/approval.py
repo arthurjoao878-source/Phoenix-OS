@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -42,6 +42,10 @@ _RESOURCE_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._:/-]{0,1023})\Z")
 _IMPLEMENTATION_ID_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,127})\Z")
 _APPROVAL_V1 = 1
 _APPROVAL_V2 = 2
+
+# Adapters whose approval needs a person, with the permission that this person must hold.
+# The rule is here, and not in one composition, so that another composition cannot forget it.
+PERSON_APPROVED_ADAPTERS: Mapping[str, str] = {"governed-application-launch": "host.app.launch"}
 
 
 def _utc_now() -> datetime:
@@ -419,6 +423,7 @@ class InMemoryToolApprovalService:
                 or now >= entry.challenge.expires_at
             ):
                 raise AgentApprovalRejectedError()
+            _require_person_approver(entry.challenge, approver)
             entry.status = ToolApprovalStatus.APPROVED
             entry.approved_by = approver.principal
             entry.approved_at = now
@@ -634,6 +639,23 @@ def _require_authenticated_context(context: SecurityContext) -> None:
     if not isinstance(context, SecurityContext):
         raise TypeError("context must be SecurityContext")
     if not context.authenticated:
+        raise AgentApprovalRejectedError()
+
+
+def _require_person_approver(challenge: ToolApprovalChallenge, approver: SecurityContext) -> None:
+    """Require the person bound to the task, or another person when a program is asking."""
+
+    permission = PERSON_APPROVED_ADAPTERS.get(challenge.adapter_id or "")
+    if permission is None:
+        return
+    if approver.principal_type is not PrincipalType.USER or permission not in approver.permissions:
+        raise AgentApprovalRejectedError()
+    same_identity = approver.principal == challenge.principal
+    if challenge.principal_type is PrincipalType.USER:
+        accepted = same_identity and approver.session_id == challenge.session_id
+    else:
+        accepted = not same_identity
+    if not accepted:
         raise AgentApprovalRejectedError()
 
 

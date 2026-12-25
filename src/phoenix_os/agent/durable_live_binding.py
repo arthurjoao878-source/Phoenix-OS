@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
 
@@ -272,7 +272,10 @@ class StoreBackedDurableModelTurnBindingProvider:
 
 
 class StoreBackedDurableToolInvocationBindingProvider:
-    """Publish one exact tool-invocation safe boundary under the current lease."""
+    """Publish one exact tool-invocation safe boundary under the current lease.
+
+    ``invocation_record`` adds content-free values about the invocation to that boundary.
+    """
 
     def __init__(
         self,
@@ -281,6 +284,7 @@ class StoreBackedDurableToolInvocationBindingProvider:
         lease_manager: DurableLeaseManager,
         lease: DurableLease,
         metadata_projector: DurableCheckpointMetadataProjector | None = None,
+        invocation_record: Callable[[ToolInvocationRequest], Mapping[str, str]] | None = None,
         checkpoint_id_factory: Callable[[], CheckpointId] = CheckpointId,
     ) -> None:
         if not isinstance(store, DurableRunStore):
@@ -305,6 +309,7 @@ class StoreBackedDurableToolInvocationBindingProvider:
         self._lease_manager = lease_manager
         self._lease = lease
         self._metadata_projector = metadata_projector
+        self._invocation_record = invocation_record
         self._checkpoint_id_factory = checkpoint_id_factory
 
     async def bind(
@@ -414,6 +419,7 @@ class StoreBackedDurableToolInvocationBindingProvider:
         if not isinstance(checkpoint_id, CheckpointId):
             raise TypeError("checkpoint_id_factory must return CheckpointId")
 
+        recorded = {} if self._invocation_record is None else self._invocation_record(invocation)
         metadata_values = project_durable_checkpoint_metadata(
             self._metadata_projector,
             current,
@@ -422,7 +428,7 @@ class StoreBackedDurableToolInvocationBindingProvider:
             step_id=invocation.step_id,
             next_operation=CheckpointNextOperation.TOOL_INVOCATION,
             active_attempt=None,
-            metadata=current.metadata.metadata,
+            metadata={**current.metadata.metadata, **recorded},
         )
         metadata = replace(
             current.metadata,

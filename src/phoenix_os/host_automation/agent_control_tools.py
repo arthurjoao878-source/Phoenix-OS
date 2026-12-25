@@ -339,14 +339,7 @@ class HostApplicationLaunchToolAdapter(_ContextRequiredHostToolAdapter):
         final_admission: ToolFinalAdmissionValidator | None = None,
     ) -> ToolInvocationResult:
         _require_context(context)
-        _require_tool_request(request, self.tool_id)
-        application_id = _launch_arguments(request.arguments, self._applications)
-        resource = host_application_resource(self._host_id, application_id)
-        _require_resolved_resource(request, resource)
-        host_request = HostApplicationLaunchRequest(
-            host_id=self._host_id,
-            application_id=application_id,
-        )
+        host_request = self._launch_request(request)
         if final_admission is None:
             result = await self._service.launch_application(host_request, context)
         else:
@@ -370,6 +363,16 @@ class HostApplicationLaunchToolAdapter(_ContextRequiredHostToolAdapter):
             request,
             context,
             final_admission=final_admission,
+        )
+
+    def _launch_request(self, request: ToolInvocationRequest) -> HostApplicationLaunchRequest:
+        _require_tool_request(request, self.tool_id)
+        application_id = _launch_arguments(request.arguments, self._applications)
+        resource = host_application_resource(self._host_id, application_id)
+        _require_resolved_resource(request, resource)
+        return HostApplicationLaunchRequest(
+            host_id=self._host_id,
+            application_id=application_id,
         )
 
 

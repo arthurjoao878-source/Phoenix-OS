@@ -100,6 +100,11 @@ from phoenix_os.host_automation.contracts import (
     HostAutomationLimits,
     HostId,
 )
+from phoenix_os.host_automation.governed_launch import (
+    GovernedApplicationLaunchToolAdapter,
+    GovernedLaunchHost,
+    governed_application_launch_tool_descriptor,
+)
 from phoenix_os.host_automation.service import HostAutomationService
 from phoenix_os.integrated_agent.contracts import (
     IntegratedBudgetExtension,
@@ -469,6 +474,29 @@ def integrated_host_application_launch_registration(
             limits=limits,
             applications=applications,
         ),
+    )
+
+
+def integrated_governed_launch_registration(
+    binding: IntegratedDownstreamBridgeBinding,
+    service: HostAutomationService,
+    host: GovernedLaunchHost,
+) -> IntegratedToolRegistration:
+    """Register the launch tool of a governed host, with the closed list of its programs."""
+
+    _require_downstream_bridge(
+        binding,
+        boundary=IntegratedDownstreamBoundary.HOST,
+        binding_id=integrated_host_binding_id(host.host_id),
+        generation=None,
+        tool_id=ToolId(HOST_APPLICATION_LAUNCH_ACTION),
+        action_family=HOST_APPLICATION_LAUNCH_ACTION,
+    )
+    return _issue_integrated_tool_registration(
+        binding=binding,
+        descriptor=governed_application_launch_tool_descriptor(host),
+        resolver=host_application_launch_tool_resolver(host.host_id, host.application_ids),
+        adapter=GovernedApplicationLaunchToolAdapter(service, host),
     )
 
 
@@ -864,8 +892,12 @@ def integrated_development_checkout_dogfood_profile(
     budget_extension: IntegratedBudgetExtension | None = None,
     durability_profile: str | None = None,
     allow_workspace_patch: bool = False,
+    launch_host_id: HostId | None = None,
 ) -> IntegratedDogfoodProfile:
-    """Compose the development profile over one exact server-registered checkout."""
+    """Compose the development profile over one exact server-registered checkout.
+
+    ``launch_host_id`` adds one tool, which opens configured programs through that host.
+    """
 
     if not isinstance(registration, RegisteredDevelopmentCheckout):
         raise TypeError("registration must be RegisteredDevelopmentCheckout")
@@ -897,6 +929,17 @@ def integrated_development_checkout_dogfood_profile(
                 str(CHECKOUT_PATCH_TOOL_ID),
             )
         )
+    host: IntegratedCapabilityProfileBinding | None = None
+    if launch_host_id is not None:
+        host = IntegratedCapabilityProfileBinding(
+            boundary=IntegratedDownstreamBoundary.HOST,
+            binding_id=integrated_host_binding_id(launch_host_id),
+        )
+        tool_bindings.append(
+            _dogfood_bridge(
+                ToolId(HOST_APPLICATION_LAUNCH_ACTION), host, HOST_APPLICATION_LAUNCH_ACTION
+            )
+        )
     execution = IntegratedExecutionProfile(
         profile_id=profile_id,
         generation=generation,
@@ -908,6 +951,7 @@ def integrated_development_checkout_dogfood_profile(
             IntegratedBudgetExtension() if budget_extension is None else budget_extension
         ),
         workspace_binding=workspace,
+        host_profile_binding=host,
         durability_profile=durability_profile,
     )
     return IntegratedDogfoodProfile(DogfoodTaskClass.DEVELOPMENT, execution)

@@ -222,6 +222,17 @@ class AgentToolApprovalHold(Protocol):
 
 
 @runtime_checkable
+class AgentToolOwnedApproval(Protocol):
+    """Optional driver that asks for the approval of some tools by itself.
+
+    Such a tool must be prepared before there is anything exact to review, so the loop does not ask
+    first. The driver must then refuse any call that did not receive its own approval.
+    """
+
+    def owns_approval(self, adapter: ToolAdapter) -> bool: ...
+
+
+@runtime_checkable
 class ToolApprovalResolver(Protocol):
     """Return server-issued evidence after one externally reviewed challenge."""
 
@@ -724,6 +735,14 @@ class AgentLoop:
                     argument_bytes = len(canonical_agent_json_bytes(resolution.arguments))
                     state.budget.require_argument_bytes(argument_bytes)
                     invocation_created_at = self._now()
+                    proposal_remaining = proposal.deadline - invocation_created_at
+                    if proposal_remaining <= timedelta(0):
+                        raise AgentServiceUnavailableError()
+                    driver_owns_approval = isinstance(
+                        _tool_execution_driver, AgentToolOwnedApproval
+                    ) and _tool_execution_driver.owns_approval(
+                        self._registry.resolve_adapter(resolution.descriptor.tool_id)
+                    )
                     invocation = ToolInvocationRequest(
                         agent_id=request.agent_id,
                         run_id=request.run_id,
@@ -738,7 +757,9 @@ class AgentLoop:
                             state.budget.deadline,
                             request.limits.tool_call_timeout,
                             resolution.descriptor.timeout,
-                            proposal.deadline - invocation_created_at,
+                            # A person reads during such a call, and the time that the model
+                            # used to answer must not come out of the time to read.
+                            *(() if driver_owns_approval else (proposal_remaining,)),
                         ),
                     )
                 except BaseException as exception:
@@ -799,7 +820,10 @@ class AgentLoop:
                     ),
                     context,
                 )
-                if tool_descriptor_requires_approval(resolution.descriptor):
+                if (
+                    tool_descriptor_requires_approval(resolution.descriptor)
+                    and not driver_owns_approval
+                ):
                     await self._approve(
                         request,
                         invocation,
@@ -962,7 +986,9 @@ class AgentLoop:
                     )
 
                 if tool_result.status is not ToolResultStatus.SUCCEEDED:
-                    raise ToolExecutionError()
+                    tool_failure = ToolExecutionError()
+                    tool_failure.failure_reason = tool_result.error_code
+                    raise tool_failure
                 assert tool_result.output is not None
                 validated_output = cast(
                     Mapping[str, AgentJsonValue],

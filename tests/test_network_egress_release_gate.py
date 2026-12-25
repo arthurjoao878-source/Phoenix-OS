@@ -119,18 +119,26 @@ def test_network_release_gate_artifact_names_are_exact_and_s8_compatible(tmp_pat
     release_artifact_names = namespace["_release_artifact_names"]
     exact_artifacts = namespace["_exact_artifacts"]
 
-    for version in ("0.34.0", "0.35.0", "0.36.0", "0.37.0", "0.38.0", "0.39.0", "0.39.1"):
+    for version in ("0.34.0", "0.35.0", "0.36.0", "0.37.0", "0.38.0", "0.39.0", "0.39.1", "0.40.0"):
         expected = (
             f"phoenix_os-{version}-py3-none-any.whl",
             f"phoenix_os-{version}.tar.gz",
         )
         assert release_artifact_names(version) == expected
 
-    for unsupported in ("0.38.0.dev1", "0.38.1", "0.39.0.dev1", "0.39.2", "0.40.0", "1.0.0"):
+    for unsupported in (
+        "0.38.0.dev1",
+        "0.38.1",
+        "0.39.0.dev1",
+        "0.39.2",
+        "0.40.0.dev1",
+        "0.40.1",
+        "1.0.0",
+    ):
         with pytest.raises(RuntimeError, match="unsupported network-egress release version"):
             release_artifact_names(unsupported)
 
-    expected = release_artifact_names("0.39.1")
+    expected = release_artifact_names("0.40.0")
     for name in expected:
         (tmp_path / name).write_bytes(b"release-test")
 
@@ -147,7 +155,7 @@ def test_network_release_gate_main_uses_exact_artifact_names_without_wildcards()
     for phrase in (
         (
             '_SUPPORTED_RELEASE_VERSIONS = frozenset({"0.34.0", "0.35.0", '
-            '"0.36.0", "0.37.0", "0.38.0", "0.39.0", "0.39.1"})'
+            '"0.36.0", "0.37.0", "0.38.0", "0.39.0", "0.39.1", "0.40.0"})'
         ),
         'f"phoenix_os-{version}-py3-none-any.whl"',
         'f"phoenix_os-{version}.tar.gz"',

@@ -28,6 +28,11 @@ from phoenix_os.agent.workspace_authorization import (
 )
 from phoenix_os.agent.workspace_contracts import WorkspaceScope
 from phoenix_os.control_plane.task_runtime_bridge import TaskExecutionAuthority
+from phoenix_os.host_automation.authorization import (
+    HOST_APPLICATION_LAUNCH_ACTION,
+    host_application_resource,
+)
+from phoenix_os.host_automation.contracts import HostApplicationId, HostId
 from phoenix_os.inference.authorization import (
     INFERENCE_MODEL_ACTION,
     inference_model_resource,
@@ -75,6 +80,20 @@ class TaskCheckoutAuthorityTarget:
             raise TypeError("registration must be RegisteredDevelopmentCheckout")
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class TaskLaunchAuthorityTarget:
+    """One configured program, by name, on the governed host of the reviewed runtime."""
+
+    host_id: HostId
+    application_id: HostApplicationId
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.host_id, HostId):
+            raise TypeError("host_id must be HostId")
+        if not isinstance(self.application_id, HostApplicationId):
+            raise TypeError("application_id must be HostApplicationId")
+
+
 @dataclass(frozen=True, slots=True)
 class TaskExecutionPolicyTargets:
     """Content-free exact resources selected for one already-admitted task run."""
@@ -86,6 +105,7 @@ class TaskExecutionPolicyTargets:
     tools: tuple[TaskToolAuthorityTarget, ...] = ()
     workspace_scopes: tuple[WorkspaceScope, ...] = ()
     checkout: TaskCheckoutAuthorityTarget | None = None
+    launches: tuple[TaskLaunchAuthorityTarget, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, AgentRunId):
@@ -113,9 +133,15 @@ class TaskExecutionPolicyTargets:
             TaskCheckoutAuthorityTarget,
         ):
             raise TypeError("checkout must be TaskCheckoutAuthorityTarget or None")
+        launches = tuple(self.launches)
+        if any(not isinstance(item, TaskLaunchAuthorityTarget) for item in launches):
+            raise TypeError("launches must contain TaskLaunchAuthorityTarget values")
+        if len(set(launches)) != len(launches):
+            raise ValueError("task policy targets contain duplicate launches")
 
         object.__setattr__(self, "tools", tuple(sorted(tools)))
         object.__setattr__(self, "workspace_scopes", tuple(sorted(scopes)))
+        object.__setattr__(self, "launches", tuple(sorted(launches)))
 
 
 class TaskExecutionPolicyBinding:
@@ -382,6 +408,22 @@ def _task_policy_rules(
                     ),
                 )
             )
+
+    # An operator without the permission matches none of these, so only the launch is refused.
+    rules.extend(
+        _allow_rule(
+            rule_id=f"{prefix}.launch-{index}",
+            action=HOST_APPLICATION_LAUNCH_ACTION,
+            resource=host_application_resource(launch.host_id, launch.application_id),
+            permission=HOST_APPLICATION_LAUNCH_ACTION,
+            context=context,
+            attributes={
+                "host_id": str(launch.host_id),
+                "application_id": str(launch.application_id),
+            },
+        )
+        for index, launch in enumerate(targets.launches)
+    )
 
     if AGENT_CANCEL_ACTION in context.permissions or AGENT_RESUME_ACTION in context.permissions:
         durable_run_id = integrated_durable_run_id(targets.run_id)

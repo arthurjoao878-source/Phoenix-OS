@@ -242,6 +242,16 @@ class HostAutomationService:
         )
         return result
 
+    async def authorize_application_launch(
+        self,
+        request: HostApplicationLaunchRequest,
+        context: SecurityContext,
+    ) -> None:
+        """Check the policy without any effect, before a launch is prepared for a review."""
+
+        async with self._operation_scope():
+            await self._authorizer.authorize_application_launch(request, context)
+
     async def launch_application(
         self,
         request: HostApplicationLaunchRequest,

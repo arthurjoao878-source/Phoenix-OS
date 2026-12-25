@@ -7,7 +7,7 @@ objects and authority.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 
 from phoenix_os.agent.checkout_patch_durable import checkout_patch_leftover_name
@@ -22,6 +22,8 @@ from phoenix_os.agent.durable_contracts import (
     DurableCancellationRequest,
     DurableLease,
     DurableRunStatus,
+    ExecutionAttemptKind,
+    ExecutionAttemptStatus,
     ResumeReason,
     ResumeRequest,
 )
@@ -32,6 +34,7 @@ from phoenix_os.control_plane.operator_configuration import (
     OperatorConfiguration,
     OperatorProfileConfiguration,
 )
+from phoenix_os.host_automation.launch_record import unconfirmed_launch
 from phoenix_os.integrated_agent.contracts import IntegratedOrchestrationPhase
 from phoenix_os.integrated_agent.durable_projection import decode_integrated_durable_projection
 from phoenix_os.integrated_agent.durable_run import integrated_durable_run_id
@@ -85,6 +88,8 @@ class TaskStatusSummary:
     durable_recovery_disposition: str | None
     terminal_category: str | None
     workspace_patch_leftover_name: str | None = None
+    unconfirmed_application: str | None = None
+    recover_expected_version: int | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -116,6 +121,7 @@ class TaskStatusSummary:
         for label, optional_integer_value in (
             ("accepted_tool_proposals", self.accepted_tool_proposals),
             ("rejected_tool_proposals", self.rejected_tool_proposals),
+            ("recover_expected_version", self.recover_expected_version),
         ):
             if optional_integer_value is not None and (
                 isinstance(optional_integer_value, bool)
@@ -129,11 +135,22 @@ class TaskStatusSummary:
             ("durable_recovery_disposition", self.durable_recovery_disposition),
             ("terminal_category", self.terminal_category),
             ("workspace_patch_leftover_name", self.workspace_patch_leftover_name),
+            ("unconfirmed_application", self.unconfirmed_application),
         ):
             if optional_string_value is not None and (
                 not isinstance(optional_string_value, str) or not optional_string_value
             ):
                 raise ValueError(f"{label} must be a non-empty string or None")
+
+
+def task_status_document(summary: TaskStatusSummary) -> dict[str, object]:
+    """Return the public form. The last two fields appear only while something is unconfirmed."""
+
+    document = asdict(summary)
+    for name in ("unconfirmed_application", "recover_expected_version"):
+        if document[name] is None:
+            del document[name]
+    return document
 
 
 def project_authorized_durable_task_status(
@@ -211,6 +228,16 @@ def project_authorized_durable_task_status(
             raise TaskRuntimeBridgeValidationError() from exception
         recovery_disposition = disposition.value
 
+    application = unconfirmed_launch(checkpoint)
+    attempt = checkpoint.metadata.active_attempt
+    recoverable = checkpoint.status is DurableRunStatus.ACTIVE and (
+        application is not None
+        or (
+            attempt is not None
+            and attempt.kind is ExecutionAttemptKind.MODEL_TURN
+            and attempt.status is ExecutionAttemptStatus.STARTED
+        )
+    )
     return TaskStatusSummary(
         schema_version=1,
         task_id=str(projection.task_id),
@@ -235,6 +262,8 @@ def project_authorized_durable_task_status(
         workspace_patch_leftover_name=checkout_patch_leftover_name(
             checkpoint.metadata.active_attempt
         ),
+        unconfirmed_application=application,
+        recover_expected_version=checkpoint.run_version.value if recoverable else None,
     )
 
 

@@ -16,6 +16,15 @@ class TaskFailureReason(StrEnum):
     PATCH_FILE_NOT_READ = "the model proposed a change to a file it had not read in this task"
     PATCH_TARGET_CHANGED = "the file changed after the model read it, so the change was refused"
     TARGET_UNAVAILABLE = "the file is missing, protected, or not allowed"
+    LAUNCH_NOT_APPROVED = "the program was not approved, so nothing was opened"
+    LAUNCH_PERMISSION_MISSING = (
+        "the operator may not open programs; run `phoenix operator permissions`"
+    )
+    LAUNCH_PROGRAM_NOT_READY = "the program is not ready; run `phoenix doctor`"
+    LAUNCH_EXECUTOR_NOT_READY = "the executor is not ready; run `phoenix doctor`"
+    LAUNCH_FILE_CHANGED = "the program file changed after the review, so it was not opened"
+    LAUNCH_NOT_OPENED = "the program was not opened"
+    LAUNCH_NOT_CONFIRMED = "Phoenix does not know whether the program opened; check the screen"
     UNKNOWN_TOOL = "the model asked for a tool that does not exist"
     EMPTY_ANSWER = "the model gave an empty answer"
     INVALID_ANSWER = "the model gave an answer that Phoenix could not use"
@@ -34,6 +43,13 @@ _BY_REASON = {
     "patch_file_not_read": TaskFailureReason.PATCH_FILE_NOT_READ,
     "patch_target_changed": TaskFailureReason.PATCH_TARGET_CHANGED,
     "target_unavailable": TaskFailureReason.TARGET_UNAVAILABLE,
+    "launch_not_approved": TaskFailureReason.LAUNCH_NOT_APPROVED,
+    "launch_permission_missing": TaskFailureReason.LAUNCH_PERMISSION_MISSING,
+    "launch_program_not_ready": TaskFailureReason.LAUNCH_PROGRAM_NOT_READY,
+    "launch_executor_not_ready": TaskFailureReason.LAUNCH_EXECUTOR_NOT_READY,
+    "launch_file_changed": TaskFailureReason.LAUNCH_FILE_CHANGED,
+    "launch_not_opened": TaskFailureReason.LAUNCH_NOT_OPENED,
+    "launch_not_confirmed": TaskFailureReason.LAUNCH_NOT_CONFIRMED,
     "unknown_tool": TaskFailureReason.UNKNOWN_TOOL,
     "empty_answer": TaskFailureReason.EMPTY_ANSWER,
     "model_malformed_output": TaskFailureReason.INVALID_ANSWER,
