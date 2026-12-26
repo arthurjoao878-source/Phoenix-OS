@@ -45,7 +45,10 @@ _APPROVAL_V2 = 2
 
 # Adapters whose approval needs a person, with the permission that this person must hold.
 # The rule is here, and not in one composition, so that another composition cannot forget it.
-PERSON_APPROVED_ADAPTERS: Mapping[str, str] = {"governed-application-launch": "host.app.launch"}
+PERSON_APPROVED_ADAPTERS: Mapping[str, str] = {
+    "governed-application-launch": "host.app.launch",
+    "governed-window-close": "host.window.close",
+}
 
 
 def _utc_now() -> datetime:

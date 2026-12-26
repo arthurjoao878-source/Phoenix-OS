@@ -33,6 +33,7 @@ _LIST = "workspace.list"
 _READ = "workspace.read"
 _PATCH = "workspace.patch"
 _LAUNCH = "host.app.launch"
+_CLOSE = "host.window.close"
 
 _INSTRUCTIONS = (
     "You are a careful assistant working on a project. You cannot see any project file until "
@@ -55,6 +56,31 @@ _LAUNCH_INSTRUCTIONS = (
     "listed, say that it cannot be opened here and do not open another one. The result says that "
     "the program was started; it does not say that a window appeared."
 )
+# Measured with qwen3:8b: a longer text about closing made it follow the request less.
+_CLOSE_INSTRUCTIONS = (
+    " To close a window of a program, call host_window_close with one of its listed names. A "
+    "person approves it first, so do not ask for permission. Do only what the user asked for. "
+    "Closing is all you can do: you cannot open a program, force it to end, minimize or control "
+    "it, see its windows, or give it a file, an address or text. If asked to, say so and do not "
+    "close it instead. If the program is not listed, say that it cannot be closed here and do not "
+    "use another one. The result says what happened to one window."
+)
+_LAUNCH_AND_CLOSE_INSTRUCTIONS = (
+    " To open a program, call host_app_launch. To close a window of a program, call "
+    "host_window_close. Both take one of the listed names. A person approves each one first, so "
+    "do not ask for permission. Do only what the user asked for, in that order. Opening and "
+    "closing is all you can do: you cannot force a program to end, minimize or control it, see "
+    "its windows, or give it a file, an address or text. If asked to, say so and do not open or "
+    "close it instead. If the program is not listed, say that it cannot be opened or closed here "
+    "and do not use another one. The result of opening says that the program was started; it does "
+    "not say that a window appeared. The result of closing says what happened to one window."
+)
+_PROGRAM_INSTRUCTIONS: Mapping[frozenset[str], str] = {
+    frozenset(): "",
+    frozenset({_LAUNCH}): _LAUNCH_INSTRUCTIONS,
+    frozenset({_CLOSE}): _CLOSE_INSTRUCTIONS,
+    frozenset({_LAUNCH, _CLOSE}): _LAUNCH_AND_CLOSE_INSTRUCTIONS,
+}
 
 
 _HIDDEN = (
@@ -127,10 +153,18 @@ _FORMS: Mapping[str, tuple[str, Mapping[str, object]]] = {
         ),
     ),
 }
-_LAUNCH_NAME = "host_app_launch"
+# These tools take one name. Each task has its own closed list of them, which comes in the offer.
+_PROGRAM_TOOLS: Mapping[str, tuple[str, str]] = {
+    _LAUNCH: ("host_app_launch", "Open one program on this computer, once."),
+    # The words matter: asked "fecha a calculadora", qwen3:8b used the tool that opens.
+    _CLOSE: (
+        "host_window_close",
+        "Close one window of a program, once (close, quit, fechar, encerrar, cerrar).",
+    ),
+}
 
 
-def _launch_form(offer: Mapping[object, object]) -> Mapping[str, object] | None:
+def _program_form(tool_id: str, offer: Mapping[object, object]) -> Mapping[str, object] | None:
     """Return the native form with the closed list of names, or None if the offer has no list."""
 
     value: object = offer
@@ -138,7 +172,7 @@ def _launch_form(offer: Mapping[object, object]) -> Mapping[str, object] | None:
         value = value.get(key) if isinstance(value, Mapping) else None
     if not isinstance(value, list) or not value or any(not isinstance(name, str) for name in value):
         return None
-    form = _function(_LAUNCH_NAME, "Open one program on this computer, once.")
+    form = _function(*_PROGRAM_TOOLS[tool_id])
     parameters = cast(dict[str, object], cast(dict[str, object], form["function"])["parameters"])
     parameters["properties"] = {
         "application_id": {
@@ -186,7 +220,7 @@ class NativeToolTurn:
             projected: dict[str, object] = {"prefix": _path(arguments, "prefix")}
         elif tool_id == _READ:
             projected = {"logical_path": _path(arguments, "logical_path")}
-        elif tool_id == _LAUNCH:
+        elif tool_id in _PROGRAM_TOOLS:
             # Nothing is dropped or corrected here: the closed schema refuses anything else.
             projected = dict(arguments)
         else:
@@ -257,15 +291,19 @@ def project_native_tool_turn(messages: Sequence[InferenceMessage]) -> NativeTool
     tools: list[Mapping[str, object]] = []
     for item in offered:
         tool_id = item.get("tool_id") if isinstance(item, Mapping) else None
-        if isinstance(tool_id, str) and tool_id in _FORMS:
+        if not isinstance(tool_id, str):
+            continue
+        if tool_id in _FORMS:
             name, form = _FORMS[tool_id]
-            tool_ids[name] = tool_id
-            tools.append(form)
-        elif tool_id == _LAUNCH and (launch := _launch_form(item)) is not None:
-            tool_ids[_LAUNCH_NAME] = tool_id
-            tools.append(launch)
+        elif tool_id in _PROGRAM_TOOLS and (listed := _program_form(tool_id, item)) is not None:
+            name, form = _PROGRAM_TOOLS[tool_id][0], listed
+        else:
+            continue
+        tool_ids[name] = tool_id
+        tools.append(form)
 
-    instructions = _INSTRUCTIONS + (_LAUNCH_INSTRUCTIONS if _LAUNCH_NAME in tool_ids else "")
+    program_tools = frozenset(_PROGRAM_TOOLS).intersection(tool_ids.values())
+    instructions = _INSTRUCTIONS + _PROGRAM_INSTRUCTIONS[program_tools]
     projected: list[dict[str, object]] = [{"role": "system", "content": instructions}]
     reads: dict[str, _ReadEvidence] = {}
     for message in messages[1:]:
@@ -284,7 +322,7 @@ def _tool_exchange(
     if outer.get("kind") != _TOOL_RESULT_KIND or not isinstance(raw, str):
         raise ModelProviderExecutionError()
     tool_id = outer.get("tool_id")
-    if not isinstance(tool_id, str) or tool_id not in {*_FORMS, _LAUNCH}:
+    if not isinstance(tool_id, str) or tool_id not in {*_FORMS, *_PROGRAM_TOOLS}:
         raise ModelProviderExecutionError()
     output = _trusted_json(raw)
     arguments: dict[str, object]
@@ -322,7 +360,7 @@ def _tool_exchange(
         if shown["excluded_count"]:
             shown["note"] = _HIDDEN
         raw = _json(shown)
-    elif tool_id == _LAUNCH:
+    elif tool_id in _PROGRAM_TOOLS:
         application = output.get("application_id")
         if not isinstance(application, str):
             raise ModelProviderExecutionError()
@@ -335,7 +373,7 @@ def _tool_exchange(
         reads.pop(path, None)
         arguments = {"logical_path": path}
         raw = _json({key: output.get(key) for key in ("logical_path", "status")})
-    name = _LAUNCH_NAME if tool_id == _LAUNCH else _FORMS[tool_id][0]
+    name = (_PROGRAM_TOOLS.get(tool_id) or _FORMS[tool_id])[0]
     return (
         {
             "role": "assistant",

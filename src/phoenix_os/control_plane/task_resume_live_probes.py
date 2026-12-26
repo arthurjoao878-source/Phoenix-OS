@@ -28,6 +28,7 @@ from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
 )
 from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
+from phoenix_os.host_automation.governed_close import HOST_WINDOW_CLOSE_TOOL_ID
 from phoenix_os.integrated_agent.composition import IntegratedAgentToolComposition
 from phoenix_os.integrated_agent.contracts import (
     IntegratedDataProvenance,
@@ -358,6 +359,9 @@ def compose_server_owned_task_resume_live_probes(
 
     if HOST_APPLICATION_LAUNCH_TOOL_ID in profile.tool_ids:
         expected_tools |= {HOST_APPLICATION_LAUNCH_TOOL_ID}
+
+    if HOST_WINDOW_CLOSE_TOOL_ID in profile.tool_ids:
+        expected_tools |= {HOST_WINDOW_CLOSE_TOOL_ID}
 
     if (
         frozenset(profile.tool_ids) != expected_tools

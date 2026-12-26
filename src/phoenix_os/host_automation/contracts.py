@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 from uuid import UUID, uuid4
 
@@ -372,6 +373,24 @@ class HostWindowFocusRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class HostWindowCloseRequest:
+    """Ask for one window of an application. A person decides which window it is."""
+
+    host_id: HostId
+    application_id: HostApplicationId
+    request_id: UUID = field(default_factory=uuid4)
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.host_id, HostId):
+            raise TypeError("host_id must be HostId")
+        if not isinstance(self.application_id, HostApplicationId):
+            raise TypeError("application_id must be HostApplicationId")
+        _require_uuid(self.request_id, label="request_id")
+        _aware(self.created_at, label="created_at")
+
+
+@dataclass(frozen=True, slots=True)
 class HostApplicationCloseRequest:
     host_id: HostId
     host_epoch: HostEpoch
@@ -575,6 +594,46 @@ class HostWindowFocusResult:
         _aware(self.created_at, label="created_at")
 
 
+class HostWindowCloseState(StrEnum):
+    """What Phoenix knows about one window after a request to close it."""
+
+    CLOSED = "closed"
+    HIDDEN = "hidden"
+    STILL_OPEN = "still_open"
+    QUESTION_OPEN = "question_open"
+    NO_WINDOW = "no_window"
+    CHANGED = "changed"
+    NOT_RESPONDING = "not_responding"
+    PROTECTED = "protected"
+
+
+@dataclass(frozen=True, slots=True)
+class HostWindowCloseResult:
+    """``other_window_open`` is ``None`` when the windows could not be read at the end."""
+
+    request_id: UUID
+    host_id: HostId
+    host_epoch: HostEpoch
+    application_id: HostApplicationId
+    state: HostWindowCloseState
+    other_window_open: bool | None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        _require_uuid(self.request_id, label="request_id")
+        if not isinstance(self.host_id, HostId):
+            raise TypeError("host_id must be HostId")
+        if not isinstance(self.host_epoch, HostEpoch):
+            raise TypeError("host_epoch must be HostEpoch")
+        if not isinstance(self.application_id, HostApplicationId):
+            raise TypeError("application_id must be HostApplicationId")
+        if not isinstance(self.state, HostWindowCloseState):
+            raise TypeError("state must be HostWindowCloseState")
+        if self.other_window_open is not None:
+            _require_bool(self.other_window_open, label="other_window_open")
+        _aware(self.created_at, label="created_at")
+
+
 @dataclass(frozen=True, slots=True)
 class HostApplicationCloseResult:
     request_id: UUID
@@ -686,3 +745,10 @@ class HostAutomationAdapter(Protocol):
     ) -> HostClipboardWriteResult: ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class HostWindowCloseAdapter(Protocol):
+    """Optional ability of an adapter, so that every other adapter stays as it is."""
+
+    async def close_window(self, request: HostWindowCloseRequest) -> HostWindowCloseResult: ...

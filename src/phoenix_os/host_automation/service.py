@@ -15,7 +15,10 @@ from phoenix_os.host_automation.approval import (
     HostAutomationApprovalEvidence,
     HostAutomationApprovalGate,
 )
-from phoenix_os.host_automation.authorization import HostAutomationAuthorizer
+from phoenix_os.host_automation.authorization import (
+    HostAutomationAuthorizer,
+    HostWindowCloseAuthorizer,
+)
 from phoenix_os.host_automation.contracts import (
     HostApplicationCloseRequest,
     HostApplicationCloseResult,
@@ -31,6 +34,9 @@ from phoenix_os.host_automation.contracts import (
     HostId,
     HostProcessListRequest,
     HostProcessListResult,
+    HostWindowCloseAdapter,
+    HostWindowCloseRequest,
+    HostWindowCloseResult,
     HostWindowFocusRequest,
     HostWindowFocusResult,
     HostWindowListRequest,
@@ -42,6 +48,7 @@ from phoenix_os.host_automation.errors import (
     HostAutomationError,
     HostAutomationErrorCode,
     HostAutomationIndeterminateEffectError,
+    HostAutomationOperationDisabledError,
     HostAutomationServiceUnavailableError,
     HostAutomationStaleIdentityError,
 )
@@ -290,6 +297,55 @@ class HostAutomationService:
         )
         return result
 
+    async def authorize_window_close(
+        self,
+        request: HostWindowCloseRequest,
+        context: SecurityContext,
+    ) -> None:
+        """Check the policy without any effect, before Phoenix looks at any window."""
+
+        async with self._operation_scope():
+            await self._window_close_authorizer().authorize_window_close(request, context)
+
+    async def close_window(
+        self,
+        request: HostWindowCloseRequest,
+        context: SecurityContext,
+        *,
+        final_admission: HostFinalAdmissionValidator | None = None,
+    ) -> HostWindowCloseResult:
+        started = self._started_observation(
+            HostAutomationOperation.WINDOW_CLOSE,
+            request.request_id,
+        )
+        await self._record(started, context)
+        started_ns = monotonic_ns()
+        try:
+            async with self._operation_scope():
+                await self._window_close_authorizer().authorize_window_close(request, context)
+                self._ensure_open()
+                adapter = self._adapter
+                if not isinstance(adapter, HostWindowCloseAdapter):
+                    raise HostAutomationOperationDisabledError()
+                if final_admission is not None:
+                    await final_admission()
+                result = await self._call_effectful_adapter(adapter.close_window(request))
+        except Exception as exception:
+            await self._record(
+                self._failed_observation(started, exception, started_ns),
+                context,
+            )
+            raise
+        await self._record(
+            replace(
+                started,
+                outcome=HostAutomationOperationOutcome.SUCCEEDED,
+                duration_ms=_duration_ms(started_ns),
+            ),
+            context,
+        )
+        return result
+
     async def focus_window(
         self,
         request: HostWindowFocusRequest,
@@ -477,6 +533,11 @@ class HostAutomationService:
                 self._closed = True
                 self._closing = False
                 self._operation_condition.notify_all()
+
+    def _window_close_authorizer(self) -> HostWindowCloseAuthorizer:
+        if not isinstance(self._authorizer, HostWindowCloseAuthorizer):
+            raise HostAutomationOperationDisabledError()
+        return self._authorizer
 
     def _required_close_approval_gate(self) -> HostAutomationApprovalGate:
         gate = self._approval_gate

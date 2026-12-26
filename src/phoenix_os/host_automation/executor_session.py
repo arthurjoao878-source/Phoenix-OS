@@ -26,6 +26,8 @@ from phoenix_os.host_automation.executor_process import (
 )
 from phoenix_os.host_automation.executor_protocol import (
     MAX_EXECUTOR_ANSWER_BYTES,
+    CloseAnswer,
+    CloseOutcome,
     ExecutorConversation,
     ExecutorProtocolError,
     LaunchAnswer,
@@ -37,6 +39,7 @@ from phoenix_os.host_automation.file_identity import (
     process_is_elevated,
     require_exact_path,
 )
+from phoenix_os.host_automation.window_view import WindowTarget
 from phoenix_os.host_automation.windows_effects import WindowsApplicationProfile
 
 EXECUTOR_ENTRYPOINT = "governed_executor.py"
@@ -115,14 +118,15 @@ class ExecutorSession:
     async def start(
         cls,
         executor: ExecutorDefinition,
-        catalogue: tuple[WindowsApplicationProfile, ...],
+        opens: tuple[WindowsApplicationProfile, ...],
+        closes: tuple[WindowsApplicationProfile, ...] = (),
         *,
         times: ExecutorTimes | None = None,
     ) -> ExecutorSession:
         """Check the pinned files, start them, and complete the handshake without any effect."""
 
         selected = times or ExecutorTimes()
-        conversation = ExecutorConversation(catalogue)
+        conversation = ExecutorConversation(opens, closes)
         await asyncio.to_thread(_require_pinned_executor, executor)
         deadline = time.monotonic() + selected.start.total_seconds()
         try:
@@ -160,10 +164,34 @@ class ExecutorSession:
         return self._usable and self._process.active_processes() > 0
 
     async def launch(self, application_id: HostApplicationId, sha256: str) -> LaunchAnswer:
+        """Order the executor to open one program. See ``_ordered`` for every doubt."""
+
+        return await self._ordered(
+            lambda expires: self._conversation.order(application_id, sha256, expires_at_ms=expires),
+            self._conversation.result,
+            LaunchAnswer(LaunchOutcome.UNKNOWN),
+        )
+
+    async def close_window(
+        self, application_id: HostApplicationId, target: WindowTarget
+    ) -> CloseAnswer:
+        """Order the executor to ask one exact window to close, once."""
+
+        return await self._ordered(
+            lambda expires: self._conversation.close_order(
+                application_id, target, expires_at_ms=expires
+            ),
+            self._conversation.close_result,
+            CloseAnswer(CloseOutcome.UNKNOWN),
+        )
+
+    async def _ordered[T](
+        self, write: Callable[[int], bytes], check: Callable[[bytes], T], unknown: T
+    ) -> T:
         """Send one order and return what is known about it.
 
         ``ExecutorUnavailableError`` means that nothing was sent. After the order leaves, silence, a
-        closed pipe, and an invalid answer are all ``UNKNOWN``, and the executor is ended first.
+        closed pipe, and an invalid answer are all ``unknown``, and the executor is ended first.
         """
 
         async with self._lock:
@@ -171,17 +199,12 @@ class ExecutorSession:
                 self._usable = False
                 raise ExecutorUnavailableError(ExecutorProblem.ENDED)
             seconds = self._times.order.total_seconds()
-            order = self._conversation.order(
-                application_id,
-                sha256,
-                expires_at_ms=int((time.time() + seconds) * 1_000),
-            )
+            order = write(int((time.time() + seconds) * 1_000))
             try:
-                answer = await self._exchange(order, time.monotonic() + seconds)
-                return self._conversation.result(answer)
+                return check(await self._exchange(order, time.monotonic() + seconds))
             except (_ExchangeError, ExecutorProtocolError):
                 await self._end()
-                return LaunchAnswer(LaunchOutcome.UNKNOWN)
+                return unknown
             except BaseException:
                 await self._end()
                 raise

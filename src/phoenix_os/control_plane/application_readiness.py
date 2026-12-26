@@ -17,7 +17,10 @@ from phoenix_os.control_plane.operator_configuration import (
     OperatorExecutorConfiguration,
     host_path_is_within,
 )
-from phoenix_os.host_automation.authorization import HOST_APPLICATION_LAUNCH_ACTION
+from phoenix_os.host_automation.authorization import (
+    HOST_APPLICATION_LAUNCH_ACTION,
+    HOST_WINDOW_CLOSE_ACTION,
+)
 from phoenix_os.host_automation.contracts import HostApplicationId
 from phoenix_os.host_automation.executor_protocol import MAX_EXECUTOR_CATALOGUE
 from phoenix_os.host_automation.executor_session import (
@@ -47,6 +50,8 @@ _EXECUTOR_PROBLEMS = {
     ExecutorProblem.NOT_GOVERNED: ("ungoverned", "turn_on_governed_mode"),
     ExecutorProblem.ENDED: ("unavailable", "inspect_executor_and_retry"),
 }
+# How a companion that only opens programs answers a session that may close windows.
+_UNKNOWN_VERSION = {ExecutorProblem.ENDED, ExecutorProblem.WRONG_ANSWER}
 
 
 def configured_digests(
@@ -88,7 +93,7 @@ def _file_digest_entry(
 
 
 def host_checks(configuration: OperatorConfiguration) -> list[dict[str, str]]:
-    """Return the bounded doctor checks for launching configured programs."""
+    """Return the bounded doctor checks for the configured programs."""
 
     if not configuration.executors and not configuration.applications:
         return [{"category": "host", "status": "unconfigured"}]
@@ -106,15 +111,20 @@ def host_checks(configuration: OperatorConfiguration) -> list[dict[str, str]]:
         _check("application", item.application_name, *_application_status(item, checkouts))
         for item in configuration.applications
     )
-    if any(profile.applications for profile in configuration.profiles):
-        checks.append(
-            _check(
-                "permission",
+    checks.extend(
+        _check("permission", action, "unchecked", "run_operator_permissions")
+        for action, needed in (
+            (
                 HOST_APPLICATION_LAUNCH_ACTION,
-                "unchecked",
-                "run_operator_permissions",
-            )
+                any(profile.applications for profile in configuration.profiles),
+            ),
+            (
+                HOST_WINDOW_CLOSE_ACTION,
+                any(profile.closable_applications for profile in configuration.profiles),
+            ),
         )
+        if needed
+    )
     status, action = _host_status()
     checks.append(
         {
@@ -169,16 +179,23 @@ def _executor_status(
         return "unpinned", "review_and_pin_executor_digest"
     if executor.expected_digest != digest:
         return "revision_mismatch", "review_changed_executor_and_pin_digest"
-    catalogue = tuple(
-        launchable_application(item)
-        for item in configuration.applications
-        if item.executor_name == executor.executor_name
-    )[:MAX_EXECUTOR_CATALOGUE]
-    if not catalogue:
+    closable = {
+        name for profile in configuration.profiles for name in profile.closable_applications
+    }
+    applications = [
+        item for item in configuration.applications if item.executor_name == executor.executor_name
+    ]
+    # A session has a bounded catalogue, and the closable ones decide which version it speaks.
+    applications.sort(key=lambda item: item.application_name not in closable)
+    opens = tuple(map(launchable_application, applications[:MAX_EXECUTOR_CATALOGUE]))
+    closes = tuple(item for item in opens if str(item.application_id) in closable)
+    if not opens:
         return "verified", None  # The files are the pinned ones, and nothing needs the executor.
     try:
-        asyncio.run(_shake_hands(executor, catalogue))
+        asyncio.run(_shake_hands(executor, opens, closes))
     except ExecutorUnavailableError as exception:
+        if closes and exception.problem in _UNKNOWN_VERSION and _only_opens(executor, opens):
+            return "outdated", "install_executor_that_closes_windows"
         return _EXECUTOR_PROBLEMS[exception.problem]
     except ExecutorNotEndedError:
         return "unknown", "inspect_host_and_retry"
@@ -187,10 +204,25 @@ def _executor_status(
 
 async def _shake_hands(
     executor: OperatorExecutorConfiguration,
-    catalogue: tuple[WindowsApplicationProfile, ...],
+    opens: tuple[WindowsApplicationProfile, ...],
+    closes: tuple[WindowsApplicationProfile, ...] = (),
 ) -> None:
-    session = await ExecutorSession.start(executor_definition(executor), catalogue)
+    session = await ExecutorSession.start(executor_definition(executor), opens, closes)
     await session.close()
+
+
+def _only_opens(
+    executor: OperatorExecutorConfiguration, opens: tuple[WindowsApplicationProfile, ...]
+) -> bool:
+    """Return whether the same executor completes the handshake of the previous version."""
+
+    try:
+        asyncio.run(_shake_hands(executor, opens))
+    except ExecutorUnavailableError as exception:
+        return exception.problem is ExecutorProblem.NOT_GOVERNED
+    except ExecutorNotEndedError:
+        return False
+    return True
 
 
 def executor_definition(executor: OperatorExecutorConfiguration) -> ExecutorDefinition:

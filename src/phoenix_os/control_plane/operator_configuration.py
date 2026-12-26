@@ -1,4 +1,4 @@
-"""RFC-0039 and RFC-0040 operator-facing configuration compiler.
+"""RFC-0039, RFC-0040, and RFC-0041 operator-facing configuration compiler.
 
 The TOML document is operator state. It is parsed with a closed schema and
 compiled into the existing typed inference contracts; it is never model input.
@@ -93,6 +93,8 @@ _REFUSED_APPLICATION_FILES = frozenset(
         "wt.exe",
     }
 )
+# The same program draws the Windows desktop, so none of its windows is ever asked to close.
+_REFUSED_CLOSE_FILES = frozenset({"explorer.exe"})
 _SCAFFOLD = """\
 schema_version = 1
 
@@ -146,6 +148,10 @@ schema_version = 1
 #
 # Then add this line to the profile:
 # applications = ["notepad"]
+#
+# A task may also ask an open window of a program to close. That is another list and another
+# permission, and each window is reviewed and approved on its own.
+# closable_applications = ["notepad"]
 """
 
 
@@ -213,6 +219,7 @@ class OperatorProfileConfiguration:
     read_context_utf8: bool = False
     native_tool_calling: bool = False
     applications: tuple[str, ...] = ()
+    closable_applications: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +347,11 @@ def project_operator_configuration(configuration: OperatorConfiguration) -> dict
             **({"read_context_utf8": True} if profile.read_context_utf8 else {}),
             **({"native_tool_calling": True} if profile.native_tool_calling else {}),
             **({"applications": list(profile.applications)} if profile.applications else {}),
+            **(
+                {"closable_applications": list(profile.closable_applications)}
+                if profile.closable_applications
+                else {}
+            ),
         }
         for profile in configuration.profiles
     }
@@ -685,6 +697,11 @@ def _compile_profiles(
     model_names = {model.model_name for model in models}
     workspace_by_name = {workspace.workspace_name: workspace for workspace in workspaces}
     application_names = {application.application_name for application in applications}
+    refused_for_closing = {
+        application.application_name
+        for application in applications
+        if PureWindowsPath(application.executable).name.casefold() in _REFUSED_CLOSE_FILES
+    }
     result: list[OperatorProfileConfiguration] = []
     for profile_name, value in _normalized_named_entries(document):
         with _located("profiles", profile_name):
@@ -700,6 +717,7 @@ def _compile_profiles(
                         "read_context_utf8",
                         "native_tool_calling",
                         "applications",
+                        "closable_applications",
                     }
                 ),
                 "profile",
@@ -720,10 +738,15 @@ def _compile_profiles(
             native_tool_calling = item.get("native_tool_calling", False)
             if type(native_tool_calling) is not bool:
                 raise OperatorConfigurationError("native_tool_calling must be a boolean")
-            profile_applications = _application_references(
-                item.get("applications", []), application_names
-            )
-            if read_context_utf8 and profile_applications:
+            opened = _application_references(item, "applications", application_names)
+            closed = _application_references(item, "closable_applications", application_names)
+            if len({*opened, *closed}) > MAX_OPERATOR_PROFILE_APPLICATIONS:
+                raise OperatorConfigurationError(
+                    "profile application count exceeds the supported maximum"
+                )
+            if not refused_for_closing.isdisjoint(closed):
+                raise OperatorConfigurationError("application file is refused for closing")
+            if read_context_utf8 and (opened or closed):
                 raise OperatorConfigurationError(
                     "experimental UTF-8 context requires a read-only profile"
                 )
@@ -750,22 +773,26 @@ def _compile_profiles(
                     allow_workspace_patch=allow_workspace_patch,
                     read_context_utf8=read_context_utf8,
                     native_tool_calling=native_tool_calling,
-                    applications=profile_applications,
+                    applications=opened,
+                    closable_applications=closed,
                 )
             )
     return tuple(result)
 
 
-def _application_references(value: object, configured: set[str]) -> tuple[str, ...]:
+def _application_references(
+    profile: dict[str, object], key: str, configured: set[str]
+) -> tuple[str, ...]:
+    value = profile.get(key, [])
     if not isinstance(value, list):
-        raise OperatorConfigurationError("profile applications must be a list")
+        raise OperatorConfigurationError(f"profile {key} must be a list")
     if len(value) > MAX_OPERATOR_PROFILE_APPLICATIONS:
         raise OperatorConfigurationError("profile application count exceeds the supported maximum")
     names = [_identifier(item, "application reference") for item in value]
     if len(names) != len(set(names)):
-        raise OperatorConfigurationError("profile lists an application more than once")
+        raise OperatorConfigurationError(f"profile lists an application more than once in {key}")
     if not configured.issuperset(names):
-        raise OperatorConfigurationError("profile references an unconfigured application")
+        raise OperatorConfigurationError(f"profile references an unconfigured application in {key}")
     return tuple(sorted(names))
 
 

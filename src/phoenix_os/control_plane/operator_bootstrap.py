@@ -30,7 +30,10 @@ from phoenix_os.control_plane.operator_contracts import (
     ControlPlaneOperatorToken,
 )
 from phoenix_os.control_plane.operator_state import StateControlPlaneOperatorRegistry
-from phoenix_os.host_automation.authorization import HOST_APPLICATION_LAUNCH_ACTION
+from phoenix_os.host_automation.authorization import (
+    HOST_APPLICATION_LAUNCH_ACTION,
+    HOST_WINDOW_CLOSE_ACTION,
+)
 from phoenix_os.inference.authorization import INFERENCE_MODEL_ACTION
 from phoenix_os.state.sqlite import SQLiteStateStore
 
@@ -303,4 +306,6 @@ def _task_permissions(configuration: OperatorConfiguration) -> frozenset[str]:
         permissions.add(WORKSPACE_PATCH_ACTION)
     if any(profile.applications for profile in configuration.profiles):
         permissions.add(HOST_APPLICATION_LAUNCH_ACTION)
+    if any(profile.closable_applications for profile in configuration.profiles):
+        permissions.add(HOST_WINDOW_CLOSE_ACTION)
     return frozenset(permissions)

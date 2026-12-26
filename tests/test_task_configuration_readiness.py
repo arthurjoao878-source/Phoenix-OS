@@ -312,8 +312,8 @@ def test_later_changes_to_the_configuration_do_not_hide_a_recorded_task(desk: _D
             "context_paths = []",
             f'api_key = "{_SECRET}"',
             "profiles.development: profile contains unsupported fields; accepted: "
-            "allow_workspace_patch, applications, context_paths, model, native_tool_calling, "
-            "read_context_utf8, workspace",
+            "allow_workspace_patch, applications, closable_applications, context_paths, model, "
+            "native_tool_calling, read_context_utf8, workspace",
         ),
         (
             "context_paths = []",

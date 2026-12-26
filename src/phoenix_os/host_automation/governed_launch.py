@@ -127,6 +127,14 @@ class LaunchAttempt:
     refusal: LaunchRefusal | None = None
     stays_open: bool = False
 
+    @property
+    def not_done(self) -> bool:
+        return self.outcome is LaunchOutcome.NOT_CREATED
+
+    @property
+    def answered(self) -> bool:
+        return self.outcome is LaunchOutcome.CREATED
+
 
 class HostLaunchNotDoneError(HostAutomationError):
     """There is evidence that nothing was opened."""
@@ -144,13 +152,21 @@ class GovernedLaunchHost:
         host_id: HostId,
         executor: ExecutorDefinition,
         applications: Sequence[GovernedApplication],
+        closable: Sequence[WindowsApplicationProfile] = (),
         checkouts: Sequence[str] = (),
         times: LaunchTimes | None = None,
     ) -> None:
         self._applications = {item.profile.application_id: item for item in applications}
-        if not applications or len(self._applications) != len(applications):
+        # This class closes nothing. The session needs the list when it starts.
+        self._closable = {profile.application_id: profile for profile in closable}
+        if (
+            not (applications or closable)
+            or len(self._applications) != len(applications)
+            or len(self._closable) != len(closable)
+        ):
             raise ValueError("governed host must list each application once")
-        if any(item.profile.working_directory is None for item in applications):
+        profiles = (*(item.profile for item in applications), *closable)
+        if any(profile.working_directory is None for profile in profiles):
             raise ValueError("governed application needs a working directory")
         self._host_id = host_id
         self._host_epoch = HostEpoch()
@@ -307,6 +323,7 @@ class GovernedLaunchHost:
             self._session = await ExecutorSession.start(
                 self._executor,
                 tuple(item.profile for item in self._applications.values()),
+                tuple(self._closable.values()),
                 times=self._times.executor,
             )
         if self._session is None or not self._session.usable:

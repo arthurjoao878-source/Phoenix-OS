@@ -120,6 +120,7 @@ class _FakeAdministration:
 def _summary(state: str) -> object:
     return SimpleNamespace(
         unconfirmed_application=None,
+        unconfirmed_window_close=None,
         recover_expected_version=None,
         schema_version=1,
         task_id="task-1",

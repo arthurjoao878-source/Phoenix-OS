@@ -21,6 +21,7 @@ from phoenix_os.authority.catalog import (
 from phoenix_os.host_automation.authorization import (
     HOST_APPLICATION_LAUNCH_ACTION,
     HOST_PROCESS_LIST_ACTION,
+    HOST_WINDOW_CLOSE_ACTION,
     HOST_WINDOW_LIST_ACTION,
 )
 from phoenix_os.integrated_agent.contracts import IntegratedExecutionProfileId
@@ -75,7 +76,9 @@ _ALLOWED_ACTIONS: Mapping[
                         str(CHECKOUT_PATCH_TOOL_ID),
                     }
                 ),
-                IntegratedDownstreamBoundary.HOST: frozenset({HOST_APPLICATION_LAUNCH_ACTION}),
+                IntegratedDownstreamBoundary.HOST: frozenset(
+                    {HOST_APPLICATION_LAUNCH_ACTION, HOST_WINDOW_CLOSE_ACTION}
+                ),
             }
         ),
         DogfoodTaskClass.RESEARCH: MappingProxyType(
@@ -107,7 +110,8 @@ _ALLOWED_ACTIONS: Mapping[
     }
 )
 
-# A development profile may also open configured programs. RFC-0040 keeps it to that one action.
+# A development profile may also open configured programs (RFC-0040) and ask one window of them to
+# close (RFC-0041), and nothing else on the host.
 _OPTIONAL_BOUNDARIES: Mapping[
     DogfoodTaskClass,
     frozenset[IntegratedDownstreamBoundary],
@@ -260,15 +264,16 @@ def _validate_profile(
             continue
         observed = observed_actions.get(boundary, [])
         observed_set = frozenset(observed)
-        if (
-            task_class is DogfoodTaskClass.DEVELOPMENT
-            and boundary is IntegratedDownstreamBoundary.WORKSPACE
-        ):
-            required_actions = frozenset({WORKSPACE_LIST_ACTION, WORKSPACE_READ_ACTION})
+        if task_class is DogfoodTaskClass.DEVELOPMENT:
+            # The operator chooses the others: change a file, open a program, or close a window.
+            required_actions = (
+                frozenset({WORKSPACE_LIST_ACTION, WORKSPACE_READ_ACTION})
+                if boundary is IntegratedDownstreamBoundary.WORKSPACE
+                else frozenset()
+            )
             if any(observed.count(action) != 1 for action in required_actions):
                 raise ValueError("dogfood profile must contain each minimal action exactly once")
-            patch_action = str(CHECKOUT_PATCH_TOOL_ID)
-            if observed.count(patch_action) > 1:
+            if len(observed) != len(observed_set):
                 raise ValueError("dogfood profile must not duplicate allowed actions")
             continue
         if len(observed) != len(allowed_actions) or observed_set != allowed_actions:

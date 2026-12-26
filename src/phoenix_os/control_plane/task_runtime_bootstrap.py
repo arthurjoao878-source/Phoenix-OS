@@ -14,7 +14,7 @@ import hashlib
 import json
 import sys
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
@@ -104,14 +104,29 @@ from phoenix_os.control_plane.task_runtime_composition import (
     ServerOwnedDurableIntegratedTaskRuntime,
     task_patch_prefixes,
 )
+from phoenix_os.control_plane.window_close_review import (
+    chosen_window,
+    window_choice_text,
+    window_close_result_line,
+    window_close_review_text,
+)
 from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
 from phoenix_os.host_automation.authorization import PolicyEngineHostAutomationAuthorizer
-from phoenix_os.host_automation.contracts import HostId
+from phoenix_os.host_automation.contracts import HostId, HostWindowCloseState
 from phoenix_os.host_automation.executor_protocol import LaunchOutcome
+from phoenix_os.host_automation.governed_close import (
+    GOVERNED_CLOSE_TOOL_ADAPTER_ID,
+    HOST_WINDOW_CLOSE_TOOL_ID,
+    CloseTimes,
+    GovernedWindowHost,
+    PreparedClose,
+    WindowChoice,
+)
 from phoenix_os.host_automation.governed_launch import (
     GOVERNED_LAUNCH_TOOL_ADAPTER_ID,
     GovernedApplication,
     GovernedLaunchHost,
+    LaunchTimes,
     PreparedLaunch,
 )
 from phoenix_os.host_automation.service import HostAutomationService
@@ -133,6 +148,7 @@ from phoenix_os.integrated_agent.composition import (
     integrated_checkout_patch_tool_registration,
     integrated_checkout_tool_registrations,
     integrated_development_checkout_dogfood_profile,
+    integrated_governed_close_registration,
     integrated_governed_launch_registration,
     integrated_plan_update_registration,
 )
@@ -169,15 +185,22 @@ _OWNER_ID = "rfc0039-task-runtime"
 _DURABILITY_PROFILE = "rfc0039-development-checkout"
 _CREDENTIAL_PROMPT = "Operator credential: "
 _LAUNCH_HOST_ID = HostId("local")
-_MAX_LAUNCHES_PER_TASK = 3
+_MAX_HOST_OPERATIONS_PER_TASK = 3
 _LAUNCH_NOT_CONFIRMED = "phoenix: opening not confirmed, check the screen: {}\n"
+_CLOSE_NOT_CONFIRMED = "phoenix: closing not confirmed, check the screen: {}\n"
 
 
 def _read_operator_confirmation(prompt: str, expected: str) -> bool:
-    if not isinstance(prompt, str) or not prompt:
-        raise ValueError("approval prompt must be a non-empty string")
     if not isinstance(expected, str) or not expected or expected != expected.strip():
         raise ValueError("approval confirmation token must be canonical")
+    return _read_operator_line(prompt) == expected
+
+
+def _read_operator_line(prompt: str) -> str | None:
+    """Return the line typed after one question, or nothing when it cannot be an answer."""
+
+    if not isinstance(prompt, str) or not prompt:
+        raise ValueError("approval prompt must be a non-empty string")
     sys.stderr.write(prompt)
     sys.stderr.flush()
     stream = sys.stdin
@@ -189,27 +212,37 @@ def _read_operator_confirmation(prompt: str, expected: str) -> bool:
         stream = sys.stdin
     supplied = stream.readline()
     if not supplied or len(supplied) > 64:
-        return False
-    return supplied.rstrip("\r\n") == expected
+        return None
+    return supplied.rstrip("\r\n")
 
 
 async def _await_operator_confirmation(prompt: str, expected: str, *, window: timedelta) -> bool:
     """Wait for one typed confirmation without stopping the runtime around it."""
 
-    loop = asyncio.get_running_loop()
-    answer: asyncio.Future[bool] = loop.create_future()
+    confirmed = await _await_operator(
+        lambda: _read_operator_confirmation(prompt, expected), window=window
+    )
+    return confirmed is True
 
-    def deliver(confirmed: bool) -> None:
+
+async def _await_operator[T](ask: Callable[[], T], *, window: timedelta) -> T | None:
+    """Return what the operator typed, or nothing when no answer came in time."""
+
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[T | None] = loop.create_future()
+
+    def deliver(typed: T | None) -> None:
         if not answer.done():
-            answer.set_result(confirmed)
+            answer.set_result(typed)
 
     def read() -> None:
+        typed: T | None = None
         try:
-            confirmed = _read_operator_confirmation(prompt, expected)
+            typed = ask()
         except Exception:
-            confirmed = False
+            pass
         try:
-            loop.call_soon_threadsafe(deliver, confirmed)
+            loop.call_soon_threadsafe(deliver, typed)
         except RuntimeError:
             pass  # The run already ended, so nobody is waiting for this answer.
 
@@ -222,7 +255,7 @@ async def _await_operator_confirmation(prompt: str, expected: str, *, window: ti
     except TimeoutError:
         sys.stderr.write("\nphoenix: no answer in time; nothing was approved\n")
         sys.stderr.flush()
-        return False
+        return None
 
 
 def _discard_typed_ahead() -> None:
@@ -318,15 +351,43 @@ def _show_opened_programs(
 ) -> None:
     """Tell the operator which programs Phoenix opened, whatever the model says about it."""
 
-    opened, unconfirmed = resolver.opened_programs, resolver.unconfirmed_program
-    if not finished and not opened and unconfirmed is None:
+    _show_programs(
+        "programs opened" + _resumed(resumed),
+        resolver.opened_programs,
+        _LAUNCH_NOT_CONFIRMED,
+        resolver.unconfirmed_program,
+        finished=finished,
+    )
+
+
+def _show_closed_windows(
+    resolver: _StandalonePatchApprovalResolver, *, finished: bool, resumed: bool
+) -> None:
+    """Tell the operator of which programs a window closed, whatever the model says about it."""
+
+    _show_programs(
+        "windows closed" + _resumed(resumed),
+        resolver.closed_windows,
+        _CLOSE_NOT_CONFIRMED,
+        resolver.unconfirmed_window,
+        finished=finished,
+    )
+
+
+def _resumed(resumed: bool) -> str:
+    return " since the task was resumed" if resumed else ""
+
+
+def _show_programs(
+    label: str, done: tuple[str, ...], doubt: str, unconfirmed: str | None, *, finished: bool
+) -> None:
+    if not finished and not done and unconfirmed is None:
         return
-    label = "programs opened since the task was resumed" if resumed else "programs opened"
     lines = []
-    if opened or unconfirmed is None:
-        lines.append(f"phoenix: {label}: {', '.join(opened) or 'none'}\n")
+    if done or unconfirmed is None:
+        lines.append(f"phoenix: {label}: {', '.join(done) or 'none'}\n")
     if unconfirmed is not None:
-        lines.append(_LAUNCH_NOT_CONFIRMED.format(unconfirmed))
+        lines.append(doubt.format(unconfirmed))
     _tell_operator(lines)
 
 
@@ -336,6 +397,8 @@ def _show_unconfirmed_result(summary: TaskStatusSummary) -> None:
     lines = []
     if summary.unconfirmed_application is not None:
         lines.append(_LAUNCH_NOT_CONFIRMED.format(summary.unconfirmed_application))
+    if summary.unconfirmed_window_close is not None:
+        lines.append(_CLOSE_NOT_CONFIRMED.format(summary.unconfirmed_window_close))
     if summary.recover_expected_version is not None:
         lines.append(
             "phoenix: if this task was stopped, close it with: phoenix task recover "
@@ -378,7 +441,7 @@ def _launch_review_text(
 
 
 class _StandalonePatchApprovalResolver:
-    """Ask the operator at this terminal about each patch and each program of one task."""
+    """Ask the operator at this terminal about each effect of one task."""
 
     def __init__(
         self,
@@ -386,6 +449,7 @@ class _StandalonePatchApprovalResolver:
         *,
         patches: bool = True,
         launches_asked_by: str | None = None,
+        closes_asked_by: str | None = None,
     ) -> None:
         if not isinstance(approval_service, InMemoryToolApprovalService):
             raise TypeError("approval_service must be InMemoryToolApprovalService")
@@ -394,6 +458,9 @@ class _StandalonePatchApprovalResolver:
         self._launches_asked_by = launches_asked_by
         self._opened_programs: list[str] = []
         self._unconfirmed_program: str | None = None
+        self._closes_asked_by = closes_asked_by
+        self._closed_windows: list[str] = []
+        self._unconfirmed_window: str | None = None
         self._approver: SecurityContext | None = None
         self._applied_paths: list[str] = []
         self._unconfirmed_path: str | None = None
@@ -425,6 +492,22 @@ class _StandalonePatchApprovalResolver:
         """Return the application of an approved launch whose result is not known."""
 
         return self._unconfirmed_program
+
+    @property
+    def reviews_closes(self) -> bool:
+        return self._closes_asked_by is not None
+
+    @property
+    def closed_windows(self) -> tuple[str, ...]:
+        """Return the application of each window that Phoenix saw disappear, in order."""
+
+        return tuple(self._closed_windows)
+
+    @property
+    def unconfirmed_window(self) -> str | None:
+        """Return the application of a close request whose result is not known."""
+
+        return self._unconfirmed_window
 
     @property
     def approval_service(self) -> InMemoryToolApprovalService:
@@ -558,6 +641,53 @@ class _StandalonePatchApprovalResolver:
             self._opened_programs.append(application + seen)
         elif outcome is LaunchOutcome.UNKNOWN:
             self._unconfirmed_program = application
+
+    async def choose_window(self, choice: WindowChoice, *, waiting: timedelta) -> int:
+        """Let the operator pick one of the listed windows. This approves nothing."""
+
+        if self._approver is None or self._closes_asked_by is None:
+            raise AgentApprovalRejectedError()
+        sys.stderr.write(window_choice_text(choice))
+        sys.stderr.flush()
+        _discard_typed_ahead()
+        number = chosen_window(
+            await _await_operator(
+                lambda: _read_operator_line("Type the number of one window: "), window=waiting
+            ),
+            len(choice.windows),
+        )
+        if number is None:
+            raise AgentApprovalRejectedError()
+        return number
+
+    async def resolve_prepared_close(
+        self, challenge: ToolApprovalChallenge, prepared: PreparedClose, *, reading: timedelta
+    ) -> ToolApprovalEvidence:
+        """Show the exact window and require exact CLOSE confirmation."""
+
+        context = self._bound_context(challenge)
+        asked_by = self._closes_asked_by
+        if asked_by is None or challenge.adapter_id != GOVERNED_CLOSE_TOOL_ADAPTER_ID:
+            raise AgentApprovalRejectedError()
+        # A review that cannot be written whole raises here, and the caller asks nothing.
+        sys.stderr.write(window_close_review_text(challenge, prepared, asked_by=asked_by))
+        sys.stderr.flush()
+        _discard_typed_ahead()
+        if not await _await_operator_confirmation(
+            "Type CLOSE to ask exactly this window to close, once: ", "CLOSE", window=reading
+        ):
+            raise AgentApprovalRejectedError()
+        return await self._approval_service.approve(challenge.approval_id, context)
+
+    def report_close(self, *, application: str, state: HostWindowCloseState | None) -> None:
+        """Say at once why a window is not closed, and keep the others for the end of the task."""
+
+        if state is None:
+            self._unconfirmed_window = application
+        elif state is HostWindowCloseState.CLOSED:
+            self._closed_windows.append(application)
+        else:
+            _tell_operator([window_close_result_line(application, state)])
 
     def _bound_context(self, challenge: ToolApprovalChallenge) -> SecurityContext:
         if not isinstance(challenge, ToolApprovalChallenge):
@@ -885,11 +1015,13 @@ class StandaloneTaskRuntimeBridge:
                         run_state=None if outcome is None else outcome.status,
                         resumed=action == "resume",
                     )
+                    started = outcome is not None or (action == "run" and session_token is not None)
                     if approval_resolver is not None and approval_resolver.reviews_launches:
-                        started = outcome is not None or (
-                            action == "run" and session_token is not None
-                        )
                         _show_opened_programs(
+                            approval_resolver, finished=started, resumed=action == "resume"
+                        )
+                    if approval_resolver is not None and approval_resolver.reviews_closes:
+                        _show_closed_windows(
                             approval_resolver, finished=started, resumed=action == "resume"
                         )
                 if approval_resolver is not None:
@@ -955,7 +1087,7 @@ async def _profile_for_existing_run(
 def _standalone_development_data_flow_policy(
     checkout: RegisteredDevelopmentCheckoutAdapter,
     *,
-    launches: bool = False,
+    uses_host: bool = False,
 ) -> IntegratedDataFlowPolicy:
     """Allow only the provenance routes required by the bounded development task."""
 
@@ -983,7 +1115,7 @@ def _standalone_development_data_flow_policy(
         ("orchestration", IntegratedDataSink.ORCHESTRATION_STATE, False),
         ("result", IntegratedDataSink.USER_RESULT, True),
     )
-    if launches:
+    if uses_host:
         # Any text may lead the model to ask. Only a configured name can pass, and a person decides.
         sink_specs += (("host", IntegratedDataSink.HOST_EFFECT, False),)
 
@@ -1004,13 +1136,20 @@ def _standalone_development_data_flow_policy(
     )
 
 
+def _host_times(launch_host: GovernedLaunchHost) -> tuple[LaunchTimes | CloseTimes, ...]:
+    if isinstance(launch_host, GovernedWindowHost):
+        return launch_host.times, launch_host.close_times
+    return (launch_host.times,)
+
+
 def _standalone_service_limits(launch_host: GovernedLaunchHost | None) -> AgentLimits:
-    """Give one tool call the time of a whole launch, which includes the time to read."""
+    """Give one tool call the time of a whole review, which includes the time to read."""
 
     limits = AgentLimits()
     if launch_host is None:
         return limits
-    return replace(limits, tool_call_timeout=max(limits.tool_call_timeout, launch_host.times.total))
+    needed = max(times.total for times in _host_times(launch_host))
+    return replace(limits, tool_call_timeout=max(limits.tool_call_timeout, needed))
 
 
 def _standalone_development_agent_limits(
@@ -1110,18 +1249,30 @@ def _launch_host(
 ) -> GovernedLaunchHost | None:
     """Compose the programs of this profile. No process starts before the model asks for one."""
 
-    if not operator_profile.applications:
+    opened = [configuration.application(name) for name in operator_profile.applications]
+    closed = [configuration.application(name) for name in operator_profile.closable_applications]
+    if not (opened or closed):
         return None
-    applications = [configuration.application(name) for name in operator_profile.applications]
-    (executor_name,) = {application.executor_name for application in applications}
-    return GovernedLaunchHost(
+    (executor_name,) = {application.executor_name for application in (*opened, *closed)}
+    executor = executor_definition(configuration.executor(executor_name))
+    applications = [
+        GovernedApplication(launchable_application(application), application.expected_digest)
+        for application in opened
+    ]
+    checkouts = registered_checkouts(configuration)
+    if not closed:
+        return GovernedLaunchHost(
+            host_id=_LAUNCH_HOST_ID,
+            executor=executor,
+            applications=applications,
+            checkouts=checkouts,
+        )
+    return GovernedWindowHost(
         host_id=_LAUNCH_HOST_ID,
-        executor=executor_definition(configuration.executor(executor_name)),
-        applications=[
-            GovernedApplication(launchable_application(application), application.expected_digest)
-            for application in applications
-        ],
-        checkouts=registered_checkouts(configuration),
+        executor=executor,
+        applications=applications,
+        closable=[launchable_application(application) for application in closed],
+        checkouts=checkouts,
     )
 
 
@@ -1161,6 +1312,7 @@ async def _compose_runtime(
     )
 
     launch_host = _launch_host(configuration, operator_profile)
+    host_id = None if launch_host is None else launch_host.host_id
     service_limits = _standalone_service_limits(launch_host)
     policy = PolicyEngine()
     execution_profile_id = IntegratedExecutionProfileId(
@@ -1171,18 +1323,19 @@ async def _compose_runtime(
         generation=IntegratedExecutionProfileGeneration(identity.generation),
         agent_id=_agent_id(operator_profile),
         data_flow_policy=_standalone_development_data_flow_policy(
-            checkout, launches=launch_host is not None
+            checkout, uses_host=launch_host is not None
         ),
         registration=checkout.registration,
         limits=_standalone_development_agent_limits(operator_model, service_limits),
         budget_extension=(
             None
             if launch_host is None
-            else IntegratedBudgetExtension(max_host_operations=_MAX_LAUNCHES_PER_TASK)
+            else IntegratedBudgetExtension(max_host_operations=_MAX_HOST_OPERATIONS_PER_TASK)
         ),
         durability_profile=_DURABILITY_PROFILE,
         allow_workspace_patch=operator_profile.allow_workspace_patch,
-        launch_host_id=None if launch_host is None else launch_host.host_id,
+        launch_host_id=host_id if operator_profile.applications else None,
+        close_host_id=host_id if operator_profile.closable_applications else None,
     ).execution_profile
     guard = IntegratedAgentExecutionGuard(execution_profile)
     planner = IntegratedPlanner(execution_profile, provenance_provider=guard)
@@ -1245,12 +1398,15 @@ async def _compose_runtime(
     approval_service: InMemoryToolApprovalService | None = None
     approval_resolver: _StandalonePatchApprovalResolver | None = None
     if launch_host is not None:
-        times = launch_host.times
-        approval_service = InMemoryToolApprovalService(ttl=times.reading + times.settling)
+        asked_by = operator_profile.model_name
+        approval_service = InMemoryToolApprovalService(
+            ttl=max(times.reading + times.settling for times in _host_times(launch_host))
+        )
         approval_resolver = _StandalonePatchApprovalResolver(
             approval_service,
             patches=operator_profile.allow_workspace_patch,
-            launches_asked_by=operator_profile.model_name,
+            launches_asked_by=asked_by if operator_profile.applications else None,
+            closes_asked_by=asked_by if operator_profile.closable_applications else None,
         )
     elif operator_profile.allow_workspace_patch:
         approval_service = InMemoryToolApprovalService()
@@ -1333,15 +1489,23 @@ def _tool_composition(
             )
         )
     if launch_host is not None:
-        registrations.append(
-            integrated_governed_launch_registration(
-                _bridge(execution_profile, HOST_APPLICATION_LAUNCH_TOOL_ID),
-                HostAutomationService(
-                    adapter=launch_host, authorizer=PolicyEngineHostAutomationAuthorizer(policy)
-                ),
-                launch_host,
-            )
+        service = HostAutomationService(
+            adapter=launch_host, authorizer=PolicyEngineHostAutomationAuthorizer(policy)
         )
+        if HOST_APPLICATION_LAUNCH_TOOL_ID in execution_profile.tool_ids:
+            registrations.append(
+                integrated_governed_launch_registration(
+                    _bridge(execution_profile, HOST_APPLICATION_LAUNCH_TOOL_ID),
+                    service,
+                    launch_host,
+                )
+            )
+        if isinstance(launch_host, GovernedWindowHost):
+            registrations.append(
+                integrated_governed_close_registration(
+                    _bridge(execution_profile, HOST_WINDOW_CLOSE_TOOL_ID), service, launch_host
+                )
+            )
     return IntegratedAgentToolComposition(execution_profile, tuple(registrations))
 
 

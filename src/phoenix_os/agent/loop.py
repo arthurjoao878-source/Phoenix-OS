@@ -1560,13 +1560,13 @@ def _deadline(now: datetime, total: datetime, *limits: timedelta) -> datetime:
     return deadline
 
 
-async def _await_approval(
-    awaitable: Awaitable[ToolApprovalEvidence],
+async def _await_approval[T](
+    awaitable: Awaitable[T],
     *,
     timeout_seconds: float,
     cancellation_grace: float,
     cancellation: AgentCancellationToken,
-) -> ToolApprovalEvidence:
+) -> T:
     operation = asyncio.ensure_future(awaitable)
     waiter = asyncio.create_task(cancellation.wait())
     try:
