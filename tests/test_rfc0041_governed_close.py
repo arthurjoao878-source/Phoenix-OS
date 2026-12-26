@@ -239,6 +239,12 @@ class _World(_LaunchWorld):
         return [json.loads(line)["type"] for line in lines]
 
 
+# Tests search for these numbers where they must not be. They are long, because five digits may
+# appear by chance inside a digest or a run identifier.
+_PRIVATE_WINDOW, _PRIVATE_THREAD, _PRIVATE_PROCESS = 3_070_707_070, 3_080_808_080, 3_090_909_090
+_PRIVATE_NUMBERS = (str(_PRIVATE_WINDOW), str(_PRIVATE_THREAD), str(_PRIVATE_PROCESS))
+
+
 def _window(tmp_path: Path, number: int = 101, **values: Any) -> PretendedWindow:
     program = str(tmp_path / "programs" / f"{values.pop('of', 'notepad')}.exe")
     return PretendedWindow(number, values.pop("title", _SECRET), program, **values)
@@ -290,7 +296,13 @@ def test_approved_request_closes_one_window_and_is_recorded(
 def test_model_receives_the_state_and_nothing_about_the_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    window = _window(tmp_path, 70_707, thread=80_808, process=90_909, kind="SecretClass")
+    window = _window(
+        tmp_path,
+        _PRIVATE_WINDOW,
+        thread=_PRIVATE_THREAD,
+        process=_PRIVATE_PROCESS,
+        kind="SecretClass",
+    )
     world = _World(tmp_path, window, _window(tmp_path, 102))
     _types(monkeypatch, "1\n", "CLOSE\n")
     result = world.run()
@@ -302,7 +314,7 @@ def test_model_receives_the_state_and_nothing_about_the_window(
         "other_window_open": True,
     }
     public = repr(result) + repr(world.attempt) + repr(world.adapter) + repr(world.descriptor)
-    for private in (_SECRET, "70707", "80808", "90909", "SecretClass", window.program):
+    for private in (_SECRET, *_PRIVATE_NUMBERS, "SecretClass", window.program):
         assert private not in public and json.dumps(private)[1:-1] not in public
 
 
@@ -1247,11 +1259,11 @@ def test_tool_offers_only_the_configured_names(tmp_path: Path) -> None:
 
 
 def test_prepared_values_stay_out_of_records(tmp_path: Path) -> None:
-    window = _window(tmp_path, 70_707, thread=80_808, process=90_909)
+    window = _window(tmp_path, _PRIVATE_WINDOW, thread=_PRIVATE_THREAD, process=_PRIVATE_PROCESS)
     attempt = _prepared(_World(tmp_path, window), window)
     text = repr(attempt) + repr(attempt.prepared)
     assert "notepad" in text
-    for private in (_SECRET, "70707", "80808", "90909", tmp_path.name, window.target.title_sha256):
+    for private in (_SECRET, *_PRIVATE_NUMBERS, tmp_path.name, window.target.title_sha256):
         assert private not in text
 
 

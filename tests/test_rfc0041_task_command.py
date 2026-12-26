@@ -27,7 +27,14 @@ from test_rfc0039_native_tool_task_end_to_end import _FILE, _TARGET, _call, _sou
 from test_rfc0040_executor_session import _executor, _executors_of, _notes
 from test_rfc0040_task_command import _QUICK, _Cut, _Desk, _Shown, windows
 from test_rfc0041_executor_session import closing_executor
-from test_rfc0041_governed_close import _TIMES, _window
+from test_rfc0041_governed_close import (
+    _PRIVATE_NUMBERS,
+    _PRIVATE_PROCESS,
+    _PRIVATE_THREAD,
+    _PRIVATE_WINDOW,
+    _TIMES,
+    _window,
+)
 
 _NOT_CONFIRMED = "phoenix: closing not confirmed, check the screen: notepad\n"
 _NONE_OPENED = "phoenix: programs opened: none\n"
@@ -157,10 +164,15 @@ def test_title_is_shown_to_the_person_and_goes_nowhere_else(
     desk: _CloseDesk, caplog: pytest.LogCaptureFixture
 ) -> None:
     title, other, kind = "Carta para Ana.txt", "Contas de 2026.xlsx", "ClasseSecreta"
-    values: dict[str, Any] = {"thread": 80_808, "process": 90_909, "kind": kind}
+    values: dict[str, Any] = {
+        "thread": _PRIVATE_THREAD,
+        "process": _PRIVATE_PROCESS,
+        "kind": kind,
+    }
+    not_chosen = 3_060_606_060
     desk.desktop.show(
-        _window(desk.tmp_path, 70_707, title=title, **values),
-        _window(desk.tmp_path, 60_606, title=other),
+        _window(desk.tmp_path, _PRIVATE_WINDOW, title=title, **values),
+        _window(desk.tmp_path, not_chosen, title=other),
         _window(desk.tmp_path, 50_505, title="Outro programa", of="calc"),
     )
     events: list[str] = []
@@ -189,13 +201,13 @@ def test_title_is_shown_to_the_person_and_goes_nowhere_else(
     assert title in shown.err and other in shown.err
     assert '"notepad"' in everything["the model"] and "notepad" in everything["the durable record"]
     assert "agent" in everything["the events"]
-    assert window_text_sha256(title) in pipe and "90909" in pipe
+    assert window_text_sha256(title) in pipe and str(_PRIVATE_PROCESS) in pipe
     for place, text in everything.items():
         for private in (title, other, kind, "Carta", "Contas", json.dumps(title)[1:-1]):
             assert private not in text, (place, private)
     for place in ("the model", "the durable record", "the events", "the logs", "the result"):
         for private in (
-            *("70707", "60606", "80808", "90909", "notepad.exe", desk.programs.name + "\\"),
+            *(*_PRIVATE_NUMBERS, str(not_chosen), "notepad.exe", desk.programs.name + "\\"),
             window_text_sha256(title),
             window_text_sha256(kind),
         ):
