@@ -30,6 +30,7 @@ from phoenix_os.agent.workspace_contracts import WorkspaceScope
 from phoenix_os.control_plane.task_runtime_bridge import TaskExecutionAuthority
 from phoenix_os.host_automation.authorization import (
     HOST_APPLICATION_LAUNCH_ACTION,
+    HOST_WINDOW_CLOSE_ACTION,
     host_application_resource,
 )
 from phoenix_os.host_automation.contracts import HostApplicationId, HostId
@@ -81,7 +82,7 @@ class TaskCheckoutAuthorityTarget:
 
 
 @dataclass(frozen=True, slots=True, order=True)
-class TaskLaunchAuthorityTarget:
+class _TaskApplicationTarget:
     """One configured program, by name, on the governed host of the reviewed runtime."""
 
     host_id: HostId
@@ -92,6 +93,18 @@ class TaskLaunchAuthorityTarget:
             raise TypeError("host_id must be HostId")
         if not isinstance(self.application_id, HostApplicationId):
             raise TypeError("application_id must be HostApplicationId")
+
+
+class TaskLaunchAuthorityTarget(_TaskApplicationTarget):
+    """A program that this task may open."""
+
+    __slots__ = ()
+
+
+class TaskCloseAuthorityTarget(_TaskApplicationTarget):
+    """A program that this task may ask to close one window. Opening it is another permission."""
+
+    __slots__ = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +119,7 @@ class TaskExecutionPolicyTargets:
     workspace_scopes: tuple[WorkspaceScope, ...] = ()
     checkout: TaskCheckoutAuthorityTarget | None = None
     launches: tuple[TaskLaunchAuthorityTarget, ...] = ()
+    closes: tuple[TaskCloseAuthorityTarget, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_id, AgentRunId):
@@ -138,10 +152,16 @@ class TaskExecutionPolicyTargets:
             raise TypeError("launches must contain TaskLaunchAuthorityTarget values")
         if len(set(launches)) != len(launches):
             raise ValueError("task policy targets contain duplicate launches")
+        closes = tuple(self.closes)
+        if any(not isinstance(item, TaskCloseAuthorityTarget) for item in closes):
+            raise TypeError("closes must contain TaskCloseAuthorityTarget values")
+        if len(set(closes)) != len(closes):
+            raise ValueError("task policy targets contain duplicate closes")
 
         object.__setattr__(self, "tools", tuple(sorted(tools)))
         object.__setattr__(self, "workspace_scopes", tuple(sorted(scopes)))
         object.__setattr__(self, "launches", tuple(sorted(launches)))
+        object.__setattr__(self, "closes", tuple(sorted(closes)))
 
 
 class TaskExecutionPolicyBinding:
@@ -409,20 +429,25 @@ def _task_policy_rules(
                 )
             )
 
-    # An operator without the permission matches none of these, so only the launch is refused.
+    # An operator without the permission matches none of these, so only that request is refused.
+    applications: tuple[tuple[str, str, tuple[_TaskApplicationTarget, ...]], ...] = (
+        ("launch", HOST_APPLICATION_LAUNCH_ACTION, targets.launches),
+        ("close", HOST_WINDOW_CLOSE_ACTION, targets.closes),
+    )
     rules.extend(
         _allow_rule(
-            rule_id=f"{prefix}.launch-{index}",
-            action=HOST_APPLICATION_LAUNCH_ACTION,
-            resource=host_application_resource(launch.host_id, launch.application_id),
-            permission=HOST_APPLICATION_LAUNCH_ACTION,
+            rule_id=f"{prefix}.{name}-{index}",
+            action=action,
+            resource=host_application_resource(item.host_id, item.application_id),
+            permission=action,
             context=context,
             attributes={
-                "host_id": str(launch.host_id),
-                "application_id": str(launch.application_id),
+                "host_id": str(item.host_id),
+                "application_id": str(item.application_id),
             },
         )
-        for index, launch in enumerate(targets.launches)
+        for name, action, items in applications
+        for index, item in enumerate(items)
     )
 
     if AGENT_CANCEL_ACTION in context.permissions or AGENT_RESUME_ACTION in context.permissions:

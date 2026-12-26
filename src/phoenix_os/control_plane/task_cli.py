@@ -228,7 +228,7 @@ def add_task_commands(commands: Any) -> None:
 
     recover = task_commands.add_parser(
         "recover",
-        help="mark an interrupted model call or program launch unknown; never resume",
+        help="mark an interrupted model call, launch, or close request unknown; never resume",
     )
     recover.add_argument("run_id")
     recover.add_argument("--expected-version", required=True, type=int)

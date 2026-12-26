@@ -91,6 +91,7 @@ from phoenix_os.host_automation.authorization import (
     HOST_CLIPBOARD_READ_ACTION,
     HOST_CLIPBOARD_WRITE_ACTION,
     HOST_PROCESS_LIST_ACTION,
+    HOST_WINDOW_CLOSE_ACTION,
     HOST_WINDOW_FOCUS_ACTION,
     HOST_WINDOW_LIST_ACTION,
     host_resource,
@@ -99,6 +100,12 @@ from phoenix_os.host_automation.contracts import (
     HostApplicationId,
     HostAutomationLimits,
     HostId,
+)
+from phoenix_os.host_automation.governed_close import (
+    GovernedWindowCloseToolAdapter,
+    GovernedWindowHost,
+    governed_window_close_tool_descriptor,
+    governed_window_close_tool_resolver,
 )
 from phoenix_os.host_automation.governed_launch import (
     GovernedApplicationLaunchToolAdapter,
@@ -500,6 +507,29 @@ def integrated_governed_launch_registration(
     )
 
 
+def integrated_governed_close_registration(
+    binding: IntegratedDownstreamBridgeBinding,
+    service: HostAutomationService,
+    host: GovernedWindowHost,
+) -> IntegratedToolRegistration:
+    """Register the closing tool of a governed host, with the closed list of its programs."""
+
+    _require_downstream_bridge(
+        binding,
+        boundary=IntegratedDownstreamBoundary.HOST,
+        binding_id=integrated_host_binding_id(host.host_id),
+        generation=None,
+        tool_id=ToolId(HOST_WINDOW_CLOSE_ACTION),
+        action_family=HOST_WINDOW_CLOSE_ACTION,
+    )
+    return _issue_integrated_tool_registration(
+        binding=binding,
+        descriptor=governed_window_close_tool_descriptor(host),
+        resolver=governed_window_close_tool_resolver(host),
+        adapter=GovernedWindowCloseToolAdapter(service, host),
+    )
+
+
 def integrated_host_window_focus_registration(
     binding: IntegratedDownstreamBridgeBinding,
     service: HostAutomationService,
@@ -893,10 +923,12 @@ def integrated_development_checkout_dogfood_profile(
     durability_profile: str | None = None,
     allow_workspace_patch: bool = False,
     launch_host_id: HostId | None = None,
+    close_host_id: HostId | None = None,
 ) -> IntegratedDogfoodProfile:
     """Compose the development profile over one exact server-registered checkout.
 
-    ``launch_host_id`` adds one tool, which opens configured programs through that host.
+    ``launch_host_id`` adds one tool, which opens configured programs through that host, and
+    ``close_host_id`` one that asks a window of them to close. A profile has one host.
     """
 
     if not isinstance(registration, RegisteredDevelopmentCheckout):
@@ -929,17 +961,19 @@ def integrated_development_checkout_dogfood_profile(
                 str(CHECKOUT_PATCH_TOOL_ID),
             )
         )
+    if None not in (launch_host_id, close_host_id) and launch_host_id != close_host_id:
+        raise ValueError("one profile cannot use two hosts")
     host: IntegratedCapabilityProfileBinding | None = None
-    if launch_host_id is not None:
-        host = IntegratedCapabilityProfileBinding(
-            boundary=IntegratedDownstreamBoundary.HOST,
-            binding_id=integrated_host_binding_id(launch_host_id),
-        )
-        tool_bindings.append(
-            _dogfood_bridge(
-                ToolId(HOST_APPLICATION_LAUNCH_ACTION), host, HOST_APPLICATION_LAUNCH_ACTION
+    for host_id, action in (
+        (launch_host_id, HOST_APPLICATION_LAUNCH_ACTION),
+        (close_host_id, HOST_WINDOW_CLOSE_ACTION),
+    ):
+        if host_id is not None:
+            host = IntegratedCapabilityProfileBinding(
+                boundary=IntegratedDownstreamBoundary.HOST,
+                binding_id=integrated_host_binding_id(host_id),
             )
-        )
+            tool_bindings.append(_dogfood_bridge(ToolId(action), host, action))
     execution = IntegratedExecutionProfile(
         profile_id=profile_id,
         generation=generation,

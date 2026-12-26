@@ -1,7 +1,7 @@
 # Phoenix OS
 
 Phoenix OS is an experimental orchestration foundation for Python 3.12+ with an optional local administrative dashboard.
-Version `0.40.0` implements forty accepted specifications:
+Version `0.41.0` implements forty-one accepted specifications:
 
 - **RFC-0001 — Phoenix Kernel:** asynchronous request lifecycle, routing, authorization,
   confirmation, cancellation, deadlines, safe errors, and lifecycle events.
@@ -131,6 +131,10 @@ Version `0.40.0` implements forty accepted specifications:
   one configured program opened from a normal task after a typed approval of that exact file,
   a closed signed protocol with one external executor, and separate answers for opened,
   not opened, and not known.
+- **RFC-0041 - Approved Window Close with Preview and Exact Target:**
+  one exact open window of a listed program asked to close from a normal task, after a typed
+  approval of that window, and separate answers for closed, hidden, still open, not asked, and
+  not known.
 
 The core intentionally contains no AI model, remote database driver, external vector database,
 concrete tool, concrete identity provider, password database, cloud vault, cryptographic key, job
@@ -149,6 +153,8 @@ state machine, checkpoint format, authority model, transparent external-effect r
 production chaos-control surface.
 RFC-0040 opens only programs listed by the operator, through a companion that is not part of the
 package. It adds no program search, argument, shell, elevation, or remembered approval.
+RFC-0041 asks a window to close like its own X button. It ends no process, answers no question of a
+program, and gives no window title to the model.
 The standard-library SQLite adapter is a local reference implementation; stronger storage remains behind
 the State Store and Audit Store protocols. Other integrations belong behind capability providers,
 lifecycle components, named services, sinks, allowlisted plugins, and external adapters.
@@ -483,6 +489,24 @@ The gate opens no program and needs no companion, model, or network. Tests that 
 skipped elsewhere. Opening real programs belongs to the
 [operator checklist](docs/rfcs/RFC-0040-operator-checklist.md).
 
+## Window-close release gate
+
+RFC-0041 adds a named network-free gate for the closing list, the reading of windows, version 2 of the
+executor protocol, the choice and the review, the recorded outcomes, and the complete `phoenix task`
+command:
+
+```bash
+python scripts/check_window_close_release.py
+```
+
+The gate runs the RFC-0041 tests, checks the 26-invariant threat review and the release documents,
+validates the wheel and the sdist, rebuilds a wheel from the sdist, and installs both wheels offline in
+isolated environments. The installed smoke confirms that no program can be closed until the operator
+lists it, and that the functions that read windows are not loaded.
+
+The gate touches no window of a person and needs no companion, model, or network. Closing real programs
+belongs to the [operator checklist](docs/rfcs/RFC-0041-operator-checklist.md).
+
 ## Windows host-automation dogfood
 
 Gate 5 is manual and Windows-only because it exercises the interactive desktop through
@@ -514,6 +538,7 @@ steps with exit code 0 and left no Notepad process running after the graceful cl
 
 ## Release notes
 
+- [Phoenix OS 0.41.0](docs/releases/v0.41.0.md)
 - [Phoenix OS 0.40.0](docs/releases/v0.40.0.md)
 - [Phoenix OS 0.39.1](docs/releases/v0.39.1.md)
 - [Phoenix OS 0.39.0](docs/releases/v0.39.0.md)
@@ -533,7 +558,7 @@ steps with exit code 0 and left no Notepad process running after the graceful cl
 - [Phoenix OS 0.25.0](docs/releases/v0.25.0.md)
 - [Phoenix OS 0.24.0](docs/releases/v0.24.0.md)
 
-The release notes summarize governed application launch, durable-recovery reliability, integrated-agent, browser-automation, network-egress, effective-authority, host-automation, agent-workspace, agent-memory, multi-agent, durable-agent, agent, inference, inbound, and webhook behavior,
+The release notes summarize approved window close, governed application launch, durable-recovery reliability, integrated-agent, browser-automation, network-egress, effective-authority, host-automation, agent-workspace, agent-memory, multi-agent, durable-agent, agent, inference, inbound, and webhook behavior,
 security boundaries, compatibility, migration, architecture decisions,
 validation, and package artifacts.
 
@@ -725,6 +750,12 @@ file. Nothing is enabled by the upgrade, and tasks without applications keep the
 
 - [Migrate v0.39.1 deployments to v0.40.0 governed application launch](docs/migrations/v0.39.1-to-v0.40.0-governed-application-launch.md)
 - [Review the RFC-0040 threat model and invariants](docs/security/RFC-0040-governed-application-launch-threat-model-review.md)
+
+Phoenix OS 0.41.0 lets a task ask one exact window of a listed program to close, after a typed approval
+of that window. Nothing is enabled by the upgrade, and closing needs a companion that supports it:
+
+- [Migrate v0.40.0 deployments to v0.41.0 approved window close](docs/migrations/v0.40.0-to-v0.41.0-approved-window-close.md)
+- [Review the RFC-0041 threat model and invariants](docs/security/RFC-0041-approved-window-close-threat-model-review.md)
 
 ## Architecture decisions
 

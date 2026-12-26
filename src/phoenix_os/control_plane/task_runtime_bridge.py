@@ -34,7 +34,7 @@ from phoenix_os.control_plane.operator_configuration import (
     OperatorConfiguration,
     OperatorProfileConfiguration,
 )
-from phoenix_os.host_automation.launch_record import unconfirmed_launch
+from phoenix_os.host_automation.launch_record import unconfirmed_close, unconfirmed_launch
 from phoenix_os.integrated_agent.contracts import IntegratedOrchestrationPhase
 from phoenix_os.integrated_agent.durable_projection import decode_integrated_durable_projection
 from phoenix_os.integrated_agent.durable_run import integrated_durable_run_id
@@ -90,6 +90,8 @@ class TaskStatusSummary:
     workspace_patch_leftover_name: str | None = None
     unconfirmed_application: str | None = None
     recover_expected_version: int | None = None
+    # The program of a close request, which leaves something else to look for than a launch.
+    unconfirmed_window_close: str | None = None
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -136,6 +138,7 @@ class TaskStatusSummary:
             ("terminal_category", self.terminal_category),
             ("workspace_patch_leftover_name", self.workspace_patch_leftover_name),
             ("unconfirmed_application", self.unconfirmed_application),
+            ("unconfirmed_window_close", self.unconfirmed_window_close),
         ):
             if optional_string_value is not None and (
                 not isinstance(optional_string_value, str) or not optional_string_value
@@ -144,10 +147,10 @@ class TaskStatusSummary:
 
 
 def task_status_document(summary: TaskStatusSummary) -> dict[str, object]:
-    """Return the public form. The last two fields appear only while something is unconfirmed."""
+    """Return the public form. The last fields appear only while something is unconfirmed."""
 
     document = asdict(summary)
-    for name in ("unconfirmed_application", "recover_expected_version"):
+    for name in ("unconfirmed_application", "recover_expected_version", "unconfirmed_window_close"):
         if document[name] is None:
             del document[name]
     return document
@@ -228,10 +231,11 @@ def project_authorized_durable_task_status(
             raise TaskRuntimeBridgeValidationError() from exception
         recovery_disposition = disposition.value
 
-    application = unconfirmed_launch(checkpoint)
+    application, window_close = unconfirmed_launch(checkpoint), unconfirmed_close(checkpoint)
     attempt = checkpoint.metadata.active_attempt
     recoverable = checkpoint.status is DurableRunStatus.ACTIVE and (
         application is not None
+        or window_close is not None
         or (
             attempt is not None
             and attempt.kind is ExecutionAttemptKind.MODEL_TURN
@@ -264,6 +268,7 @@ def project_authorized_durable_task_status(
         ),
         unconfirmed_application=application,
         recover_expected_version=checkpoint.run_version.value if recoverable else None,
+        unconfirmed_window_close=window_close,
     )
 
 

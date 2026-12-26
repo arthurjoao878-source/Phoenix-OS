@@ -1,29 +1,32 @@
-"""The name of a program in the durable record of its launch.
+"""The name of a program in the durable record of its launch, or of a request to close a window.
 
-When Phoenix stops after a launch started, nobody saw the result. The record has to say which
-program may be open, so the name is written before the order, together with the call it belongs to.
+When Phoenix stops after one of them started, nobody saw the result. The record has to say which
+program to look for, so the name is written before the order, together with the call it belongs to.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
-from phoenix_os.agent.contracts import ToolInvocationRequest
+from phoenix_os.agent.contracts import ToolId, ToolInvocationRequest
 from phoenix_os.agent.durable_contracts import CheckpointEnvelope, ExecutionAttemptStatus
 from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
+from phoenix_os.host_automation.authorization import HOST_WINDOW_CLOSE_ACTION
 
-_APPLICATION = "rfc0040.launch.application"
-_CALL = "rfc0040.launch.call_id"
+_LAUNCH = "rfc0040.launch"
+_CLOSE = "rfc0041.close"
+_RECORDED = {HOST_APPLICATION_LAUNCH_TOOL_ID: _LAUNCH, ToolId(HOST_WINDOW_CLOSE_ACTION): _CLOSE}
 
 
 def launch_record(invocation: ToolInvocationRequest) -> Mapping[str, str]:
-    """Return what a checkpoint keeps about one launch, and nothing about any other tool."""
+    """Return what a checkpoint keeps about one governed call, and nothing about any other tool."""
 
-    if invocation.tool_id != HOST_APPLICATION_LAUNCH_TOOL_ID:
+    kind = _RECORDED.get(invocation.tool_id)
+    if kind is None:
         return {}
     return {
-        _APPLICATION: str(invocation.arguments["application_id"]),
-        _CALL: str(invocation.call_id),
+        f"{kind}.application": str(invocation.arguments["application_id"]),
+        f"{kind}.call_id": str(invocation.call_id),
     }
 
 
@@ -33,12 +36,25 @@ def unconfirmed_launch(checkpoint: CheckpointEnvelope) -> str | None:
     This is derived only from durable evidence. It never looks for a process.
     """
 
+    return _unconfirmed(checkpoint, _LAUNCH)
+
+
+def unconfirmed_close(checkpoint: CheckpointEnvelope) -> str | None:
+    """Name the program of a close request that started and has no known result.
+
+    It never looks for a window: after a stop, no window is known to be the same one.
+    """
+
+    return _unconfirmed(checkpoint, _CLOSE)
+
+
+def _unconfirmed(checkpoint: CheckpointEnvelope, kind: str) -> str | None:
     attempt, metadata = checkpoint.metadata.active_attempt, checkpoint.metadata.metadata
     if (
         attempt is None
         or attempt.status
         not in {ExecutionAttemptStatus.STARTED, ExecutionAttemptStatus.INDETERMINATE}
-        or metadata.get(_CALL) != str(attempt.tool_call_id)
+        or metadata.get(f"{kind}.call_id") != str(attempt.tool_call_id)
     ):
         return None
-    return metadata.get(_APPLICATION)
+    return metadata.get(f"{kind}.application")

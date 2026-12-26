@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from phoenix_os.agent.approval import ToolApprovalService
@@ -85,6 +85,8 @@ from phoenix_os.agent.loop import (
 from phoenix_os.agent.state import AgentBudgetSnapshot, AgentCancellationToken
 from phoenix_os.agent.tools import ToolAdapter, ToolDescriptor, ToolFinalAdmissionValidator
 from phoenix_os.authority import AuthorityFreshnessValidator
+from phoenix_os.host_automation.close_driver import GovernedCloseDurableToolExecutionDriver
+from phoenix_os.host_automation.governed_driver import GovernedEffectDriver
 from phoenix_os.host_automation.launch_driver import GovernedLaunchDurableToolExecutionDriver
 from phoenix_os.host_automation.launch_record import launch_record
 from phoenix_os.integrated_agent.admission import IntegratedAgentRunBinding
@@ -288,6 +290,7 @@ def _create_checkout_read_durable_tool_execution_driver(
     approval_resolver: ToolApprovalResolver | None = None,
     read_context_utf8: bool = False,
     launches: bool = False,
+    closes: bool = False,
 ) -> AgentToolExecutionDriver:
     if not isinstance(read_budget, CheckoutReadCumulativeByteBudget):
         raise TypeError("read_budget must be CheckoutReadCumulativeByteBudget")
@@ -316,7 +319,7 @@ def _create_checkout_read_durable_tool_execution_driver(
         lease_manager=durable_stack.lease_manager,
         lease=lease,
         metadata_projector=durable_stack.metadata_projector,
-        invocation_record=launch_record if launches else None,
+        invocation_record=launch_record if launches or closes else None,
     )
     keepalive_factory = StoreBackedDurableLeaseKeepaliveFactory(
         lease_manager=durable_stack.lease_manager,
@@ -324,7 +327,7 @@ def _create_checkout_read_durable_tool_execution_driver(
         clock=clock,
     )
     keepalive_factory.require_compatible(lease)
-    driver = CheckoutPatchDurableToolExecutionDriver(
+    driver: AgentToolExecutionDriver = CheckoutPatchDurableToolExecutionDriver(
         fallback=fallback,
         binding_provider=binding_provider,
         recorder=recorder,
@@ -334,18 +337,23 @@ def _create_checkout_read_durable_tool_execution_driver(
         lease=lease,
         clock=clock,
     )
-    if not launches:
-        return driver
-    return GovernedLaunchDurableToolExecutionDriver(
-        fallback=driver,
-        binding_provider=binding_provider,
-        recorder=recorder,
-        approval_service=approval_service,
-        approval_resolver=approval_resolver,
-        lease_keepalive_factory=keepalive_factory,
-        lease=lease,
-        clock=clock,
-    )
+    governed: list[type[GovernedEffectDriver[Any]]] = []
+    if launches:
+        governed.append(GovernedLaunchDurableToolExecutionDriver)
+    if closes:
+        governed.append(GovernedCloseDurableToolExecutionDriver)
+    for governed_driver in governed:
+        driver = governed_driver(
+            fallback=driver,
+            binding_provider=binding_provider,
+            recorder=recorder,
+            approval_service=approval_service,
+            approval_resolver=approval_resolver,
+            lease_keepalive_factory=keepalive_factory,
+            lease=lease,
+            clock=clock,
+        )
+    return driver
 
 
 def integrated_durable_run_id(run_id: AgentRunId) -> DurableAgentRunId:
@@ -575,9 +583,10 @@ class IntegratedDurableRunCoordinator:
         checkpoint_id_factory: Callable[[], CheckpointId] = CheckpointId,
         read_context_utf8: bool = False,
         launches: bool = False,
+        closes: bool = False,
     ) -> None:
-        if type(read_context_utf8) is not bool or type(launches) is not bool:
-            raise TypeError("read_context_utf8 and launches must be booleans")
+        if any(type(flag) is not bool for flag in (read_context_utf8, launches, closes)):
+            raise TypeError("read_context_utf8, launches, and closes must be booleans")
         if not isinstance(service, IntegratedDurableAgentServiceDelegate):
             raise TypeError("service must implement IntegratedDurableAgentServiceDelegate")
         if not isinstance(durable_stack, DurableAgentRuntimeStack):
@@ -602,6 +611,7 @@ class IntegratedDurableRunCoordinator:
         self._service = service
         self._read_context_utf8 = read_context_utf8
         self._launches = launches
+        self._closes = closes
         self._durable_stack = durable_stack
         self._root_provider = root_provider
         self._owner_id = owner_id
@@ -718,6 +728,7 @@ class IntegratedDurableRunCoordinator:
                 approval_resolver=approval_resolver,
                 read_context_utf8=self._read_context_utf8,
                 launches=self._launches,
+                closes=self._closes,
             )
             if _authority_freshness is None:
                 result = await self._service.run(
@@ -855,6 +866,7 @@ class IntegratedDurableRunCoordinator:
                 approval_service=approval_service,
                 approval_resolver=approval_resolver,
                 launches=self._launches,
+                closes=self._closes,
             )
             service = self._service
             if not isinstance(service, IntegratedDurableAgentContinuationServiceDelegate):

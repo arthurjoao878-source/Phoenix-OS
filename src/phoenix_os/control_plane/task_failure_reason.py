@@ -25,6 +25,13 @@ class TaskFailureReason(StrEnum):
     LAUNCH_FILE_CHANGED = "the program file changed after the review, so it was not opened"
     LAUNCH_NOT_OPENED = "the program was not opened"
     LAUNCH_NOT_CONFIRMED = "Phoenix does not know whether the program opened; check the screen"
+    CLOSE_NOT_APPROVED = "it was not approved, so no window was asked to close"
+    CLOSE_PERMISSION_MISSING = (
+        "the operator may not close windows; run `phoenix operator permissions`"
+    )
+    CLOSE_WINDOWS_UNREADABLE = "the open windows could not be read, so none was asked to close"
+    CLOSE_NOT_ASKED = "no window was asked to close"
+    CLOSE_NOT_CONFIRMED = "Phoenix does not know whether the window closed; check the screen"
     UNKNOWN_TOOL = "the model asked for a tool that does not exist"
     EMPTY_ANSWER = "the model gave an empty answer"
     INVALID_ANSWER = "the model gave an answer that Phoenix could not use"
@@ -50,6 +57,13 @@ _BY_REASON = {
     "launch_file_changed": TaskFailureReason.LAUNCH_FILE_CHANGED,
     "launch_not_opened": TaskFailureReason.LAUNCH_NOT_OPENED,
     "launch_not_confirmed": TaskFailureReason.LAUNCH_NOT_CONFIRMED,
+    "close_not_approved": TaskFailureReason.CLOSE_NOT_APPROVED,
+    "close_permission_missing": TaskFailureReason.CLOSE_PERMISSION_MISSING,
+    "close_program_not_ready": TaskFailureReason.LAUNCH_PROGRAM_NOT_READY,
+    "close_windows_unreadable": TaskFailureReason.CLOSE_WINDOWS_UNREADABLE,
+    "close_executor_not_ready": TaskFailureReason.LAUNCH_EXECUTOR_NOT_READY,
+    "close_not_asked": TaskFailureReason.CLOSE_NOT_ASKED,
+    "close_not_confirmed": TaskFailureReason.CLOSE_NOT_CONFIRMED,
     "unknown_tool": TaskFailureReason.UNKNOWN_TOOL,
     "empty_answer": TaskFailureReason.EMPTY_ANSWER,
     "model_malformed_output": TaskFailureReason.INVALID_ANSWER,

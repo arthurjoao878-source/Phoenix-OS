@@ -15,6 +15,7 @@ from phoenix_os.host_automation.contracts import (
     HostId,
     HostProcessId,
     HostProcessListRequest,
+    HostWindowCloseRequest,
     HostWindowFocusRequest,
     HostWindowId,
     HostWindowListRequest,
@@ -26,6 +27,7 @@ HOST_PROCESS_LIST_ACTION = "host.process.list"
 HOST_WINDOW_LIST_ACTION = "host.window.list"
 HOST_APPLICATION_LAUNCH_ACTION = "host.app.launch"
 HOST_WINDOW_FOCUS_ACTION = "host.window.focus"
+HOST_WINDOW_CLOSE_ACTION = "host.window.close"
 HOST_APPLICATION_CLOSE_ACTION = "host.app.close"
 HOST_CLIPBOARD_WRITE_ACTION = "host.clipboard.write"
 HOST_CLIPBOARD_READ_ACTION = "host.clipboard.read"
@@ -138,6 +140,17 @@ class HostAutomationAuthorizer(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class HostWindowCloseAuthorizer(Protocol):
+    """Optional ability of an authorizer. Without it, no window is ever asked to close."""
+
+    async def authorize_window_close(
+        self,
+        request: HostWindowCloseRequest,
+        context: SecurityContext,
+    ) -> None: ...
+
+
 class PolicyEngineHostAutomationAuthorizer:
     """Apply fresh exact policy without permission or confirmation fallback."""
 
@@ -223,6 +236,25 @@ class PolicyEngineHostAutomationAuthorizer:
                 "application_id": (
                     str(request.application_id) if request.application_id is not None else "absent"
                 ),
+            },
+            created_at=request.created_at,
+        )
+
+    async def authorize_window_close(
+        self,
+        request: HostWindowCloseRequest,
+        context: SecurityContext,
+    ) -> None:
+        if not isinstance(request, HostWindowCloseRequest):
+            raise TypeError("request must be HostWindowCloseRequest")
+        _require_authenticated_context(context)
+        await self._enforce(
+            action=HOST_WINDOW_CLOSE_ACTION,
+            resource=host_application_resource(request.host_id, request.application_id),
+            context=context,
+            attributes={
+                **_base_attributes(request.host_id, request.request_id),
+                "application_id": str(request.application_id),
             },
             created_at=request.created_at,
         )

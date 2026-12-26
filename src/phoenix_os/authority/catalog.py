@@ -164,6 +164,11 @@ _BUILTIN_ENTRIES = (
         rf"{_HOST_ROOT}/window:{_UUID}",
     ),
     AuthorityCatalogEntry(
+        "host.window.close",
+        "host.window.close",
+        rf"{_HOST_ROOT}/application:{_ID}",
+    ),
+    AuthorityCatalogEntry(
         "host.app.close",
         "host.app.close",
         rf"{_HOST_ROOT}/process:{_UUID}",
@@ -240,6 +245,7 @@ _BUILTIN_MEDIATED_TRANSITIONS: Final[frozenset[tuple[str, str]]] = frozenset(
         ("tool.invoke", "host.window.list"),
         ("tool.invoke", "host.app.launch"),
         ("tool.invoke", "host.window.focus"),
+        ("tool.invoke", "host.window.close"),
         ("tool.invoke", "host.app.close"),
         ("tool.invoke", "host.clipboard.write"),
         ("tool.invoke", "host.clipboard.read"),

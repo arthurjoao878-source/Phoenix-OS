@@ -49,6 +49,7 @@ _DOCTOR_FAILURE_STATUSES = frozenset(
         "timeout",
         "revision_mismatch",
         "unknown",
+        "outdated",
         "ungoverned",
         "unpinned",
         "unsupported",

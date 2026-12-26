@@ -40,3 +40,4 @@ jobs:
       - run: python scripts/check_integrated_agent_release.py
       - run: python scripts/check_reliability_release.py
       - run: python scripts/check_governed_launch_release.py
+      - run: python scripts/check_window_close_release.py

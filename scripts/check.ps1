@@ -56,3 +56,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 python scripts/check_governed_launch_release.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+python scripts/check_window_close_release.py
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

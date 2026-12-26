@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import sys
-import tomllib
 from pathlib import Path
 
 from phoenix_os.control_plane.operator_configuration import load_operator_configuration
@@ -23,23 +22,15 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_v0400_package_and_docs_contract() -> None:
-    project = tomllib.loads(_read(_ROOT / "pyproject.toml"))["project"]
-    assert project["version"] == "0.40.0"
-    assert project["dependencies"] == []
-
+def test_v0400_preserves_release_history_and_docs_contract() -> None:
     readme = _read(_ROOT / "README.md")
-    accepted = "- Status: Accepted" in _read(_RFC)
-    words = "forty accepted specifications:"
-    if not accepted:
-        words = "thirty-nine accepted specifications and the proposed RFC-0040:"
-    assert f"Version `0.40.0` implements {words}" in readme
+    assert "- Status: Accepted" in _read(_RFC)
     assert "RFC-0040 - Governed External Executor and Approved Application Launch" in readme
     for path in (_RELEASE, _MIGRATION, _REVIEW, _CHECKLIST):
         assert f"]({path.relative_to(_ROOT).as_posix()})" in readme
 
-    changelog = _read(_ROOT / "CHANGELOG.md").split("\n## [", 2)[1]
-    assert changelog.startswith("0.40.0] - 2026-12-")
+    changelog = _read(_ROOT / "CHANGELOG.md").split("\n## [0.40.0] - 2026-12-25\n", 1)[1]
+    changelog = changelog.split("\n## [", 1)[0]
     for phrase in ("RFC-0040", "`phoenix config digests`", "spelled differently on disk"):
         assert phrase in changelog
 

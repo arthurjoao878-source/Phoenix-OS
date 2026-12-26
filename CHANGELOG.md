@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.41.0] - 2026-12-26
+
+### Added
+- `phoenix task` can ask one open window of a listed program to close, after the operator approves that exact window, as specified in RFC-0041. A profile lists the programs in `closable_applications`; the model names only a program. The request is the one of the X button, and nothing is forced.
+- With more than one window, the operator types the number of one, within 60 seconds. Phoenix shows its program, title, and start, and waits up to 120 seconds for `CLOSE`.
+- Phoenix looks at the window for up to 10 seconds after the request. Closed, hidden, still open, asking something, not asked, and not known are separate results. Every task that may close windows ends with `phoenix: windows closed:`.
+- Added the permission `host.window.close`, which `phoenix operator permissions` adds to an existing operator.
+- `phoenix doctor` reports a companion that opens programs but cannot close windows as `outdated`.
+- `phoenix task recover` also ends a task that stopped after a close request, and never asks the window again.
+- Added version 2 of the executor protocol, used only by profiles that close windows, the RFC-0041 threat-model review, operator checklist, and `python scripts/check_window_close_release.py`.
+
+### Security
+- Each approval is bound to the number, thread, process, creation time, class, and title of one window, and is used once. The window is checked again by Phoenix and by the executor before the request.
+- Windows with more permission than Phoenix, consoles, parts of the Windows desktop, and the window that Phoenix runs in are not asked to close.
+- Window titles reach only the operator. They stay out of the model context, the records, and the executor messages.
+
+### Compatibility
+- Without `closable_applications`, no window is read, no closing tool exists, and an executor receives the same messages as in 0.40.0. No database schema changed. Earlier versions refuse a configuration with the new field. The network-egress release artifact gate accepts the exact v0.41.0 artifact names; future versions remain rejected.
+
 ## [0.40.0] - 2026-12-25
 
 ### Added

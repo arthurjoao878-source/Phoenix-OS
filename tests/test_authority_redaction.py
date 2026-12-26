@@ -160,6 +160,7 @@ def test_builtin_catalog_is_exact_closed_world_authority_inventory() -> None:
         "host.window.list",
         "host.app.launch",
         "host.window.focus",
+        "host.window.close",
         "host.app.close",
         "host.clipboard.write",
         "host.clipboard.read",

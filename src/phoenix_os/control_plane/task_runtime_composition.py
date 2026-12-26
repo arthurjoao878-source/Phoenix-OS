@@ -34,6 +34,7 @@ from phoenix_os.control_plane.operator_configuration import (
 )
 from phoenix_os.control_plane.task_policy_binding import (
     TaskCheckoutAuthorityTarget,
+    TaskCloseAuthorityTarget,
     TaskExecutionPolicyTargets,
     TaskLaunchAuthorityTarget,
     TaskToolAuthorityTarget,
@@ -43,6 +44,10 @@ from phoenix_os.control_plane.task_request_mapping import (
     ServerOwnedTaskRequestMapper,
 )
 from phoenix_os.host_automation.agent_control_tools import HOST_APPLICATION_LAUNCH_TOOL_ID
+from phoenix_os.host_automation.governed_close import (
+    HOST_WINDOW_CLOSE_TOOL_ID,
+    GovernedWindowCloseToolAdapter,
+)
 from phoenix_os.host_automation.governed_launch import GovernedApplicationLaunchToolAdapter
 from phoenix_os.integrated_agent.admission import (
     IntegratedAgentAdmission,
@@ -187,6 +192,19 @@ class ServerOwnedDurableIntegratedTaskRuntime:
         if {str(item.application_id) for item in launches} != set(operator_profile.applications):
             raise IntegratedAgentConfigurationError()
 
+        closes: tuple[TaskCloseAuthorityTarget, ...] = ()
+        if HOST_WINDOW_CLOSE_TOOL_ID in composition.tool_ids:
+            closer = composition.require_registration(HOST_WINDOW_CLOSE_TOOL_ID).adapter
+            if not isinstance(closer, GovernedWindowCloseToolAdapter):
+                raise IntegratedAgentConfigurationError()
+            closes = tuple(
+                TaskCloseAuthorityTarget(closer.host.host_id, application_id)
+                for application_id in closer.host.closable_ids
+            )
+        closable = set(operator_profile.closable_applications)
+        if {str(item.application_id) for item in closes} != closable:
+            raise IntegratedAgentConfigurationError()
+
         tools = tuple(
             TaskToolAuthorityTarget(
                 tool_id=registration.tool_id,
@@ -202,6 +220,7 @@ class ServerOwnedDurableIntegratedTaskRuntime:
             tools=tools,
             checkout=TaskCheckoutAuthorityTarget(checkout_registration),
             launches=launches,
+            closes=closes,
         )
 
 
@@ -365,6 +384,7 @@ def compose_server_owned_durable_integrated_task_runtime(
         lease_renewal_interval=lease_renewal_interval,
         read_context_utf8=read_context_utf8,
         launches=HOST_APPLICATION_LAUNCH_TOOL_ID in profile.tool_ids,
+        closes=HOST_WINDOW_CLOSE_TOOL_ID in profile.tool_ids,
         clock=clock,
     )
     planner: IntegratedPlanner | None = None
