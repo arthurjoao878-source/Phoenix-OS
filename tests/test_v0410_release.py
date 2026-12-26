@@ -41,11 +41,18 @@ def test_v0410_package_and_docs_contract() -> None:
         assert phrase in changelog
 
 
-def test_v0410_release_notes_say_what_is_still_pending() -> None:
+def test_v0410_release_notes_record_the_publication() -> None:
     release = _read(_RELEASE)
-    assert re.search(r"(?m)^\*\*Release candidate finalized:\*\* 20\d\d-\d\d-\d\d$", release)
-    assert "**Publication:** pending" in release
-    assert "SHA256 `" not in release and "**Released:**" not in release
+    assert "**Released:** 2026-12-26" in release
+    assert "**Release candidate finalized:**" not in release
+    assert "**Publication:** pending" not in release
+    assert "annotated Git tag `v0.41.0`" in release
+    assert re.findall(r"SHA256 `([0-9a-f]{64})`", release) == [
+        "a58f1a4dfc49585d90bb3bdd4833fa532c4d584fdf76f1527fd1f6fd054d5b71",
+        "96f81fafa24e8c4937d1cf72cecfb68b330a5710d5d1b3b67d1e005d2c209642",
+        "3bc8ebd8da5243f5d1aab60f5c9acdd2e615f59973106a77475a3c19ffb4eed3",
+    ]
+    assert "- [x] Publication, only after a separate explicit authorization" in _read(_RFC)
     assert ("**State:** pending" in _read(_CHECKLIST)) == ("It is pending" in release)
     for path in (_MIGRATION, _REVIEW, _CHECKLIST):
         assert f"`{path.relative_to(_ROOT).as_posix()}`" in release

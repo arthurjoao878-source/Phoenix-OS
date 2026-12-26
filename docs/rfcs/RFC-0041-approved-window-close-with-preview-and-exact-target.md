@@ -727,7 +727,7 @@ programs.
 
 - [x] Guides, migration, threat model review, and named release gate
 - [x] Operator checklist with the official wheel
-- [ ] Publication, only after a separate explicit authorization
+- [x] Publication, only after a separate explicit authorization
 
 Slices 1 to 4 can finish without any change to the companion.
 
@@ -844,3 +844,4 @@ Reviewed differences and limits:
 
 Tagging and publication remain separate explicitly authorized operations. Publication artifacts and
 checksums must be built from the finalized source, because the checklist wheel predates this text.
+After explicit authorization, those operations completed on 2026-12-26 with annotated tag `v0.41.0`.
