@@ -34,7 +34,12 @@ class WindowClass(ctypes.Structure):
     ]
 
 
-for function, result, *arguments in (
+def declare(function: Any, result: Any, *arguments: Any) -> None:
+    function.restype = result
+    function.argtypes = arguments
+
+
+for signature in (
     (USER32.OpenDesktopW, HANDLE, TEXT, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD),
     (USER32.SetThreadDesktop, wintypes.BOOL, HANDLE),
     (USER32.RegisterClassW, wintypes.ATOM, ctypes.POINTER(WindowClass)),
@@ -63,8 +68,7 @@ for function, result, *arguments in (
         wintypes.LPARAM,
     ),
 ):
-    function.restype = result
-    function.argtypes = arguments
+    declare(*signature)
 
 SHOW = {"hide": 0, "show": 4, "minimize": 7}
 
