@@ -68,7 +68,14 @@ _USER32: Any = ctypes.WinDLL("user32", use_last_error=True)
 _KERNEL32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
 _ADVAPI32: Any = ctypes.WinDLL("advapi32", use_last_error=True)
 _DWMAPI: Any = ctypes.WinDLL("dwmapi")
-for _function, _result, *_arguments in (
+
+
+def _declare(function: Any, result: Any, *arguments: Any) -> None:
+    function.restype = result
+    function.argtypes = list(arguments)
+
+
+for _signature in (
     (_USER32.EnumWindows, wintypes.BOOL, _WINDOW_CALLBACK, wintypes.LPARAM),
     (_USER32.IsWindowVisible, wintypes.BOOL, wintypes.HWND),
     (_USER32.IsWindowEnabled, wintypes.BOOL, wintypes.HWND),
@@ -168,8 +175,7 @@ for _function, _result, *_arguments in (
         wintypes.DWORD,
     ),
 ):
-    _function.restype = _result
-    _function.argtypes = list(_arguments)
+    _declare(*_signature)
 
 
 @dataclass(frozen=True, slots=True)
